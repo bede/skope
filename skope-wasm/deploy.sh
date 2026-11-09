@@ -11,7 +11,7 @@ DEST="$PAGES_ROOT/skope"
 
 # The deployed app. skope/ holds only these, so a rename can't leave an orphan behind
 FILES=(index.html fonts.css app.js pairing.js protocol.js worker.js pkg/skope_wasm.js pkg/skope_wasm_bg.wasm
-  fonts/{fraunces,geist,geist-mono}-latin{,-ext}.woff2)
+  fonts/{fraunces,geist,roboto-mono}-latin{,-ext}.woff2)
 
 git -C "$PAGES_ROOT" rev-parse --git-dir > /dev/null
 
