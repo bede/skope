@@ -237,6 +237,10 @@ impl<Rf: Record, P: SeqProcessor> ParallelProcessor<Rf> for Seqs<P> {
     fn on_batch_complete(&mut self) -> paraseq::Result<()> {
         self.flush()
     }
+
+    fn on_thread_complete(&mut self) -> paraseq::Result<()> {
+        self.processor.finish()
+    }
 }
 
 impl<Rf: Record, P: SeqProcessor> PairedParallelProcessor<Rf> for Seqs<P> {
@@ -246,6 +250,10 @@ impl<Rf: Record, P: SeqProcessor> PairedParallelProcessor<Rf> for Seqs<P> {
 
     fn on_batch_complete(&mut self) -> paraseq::Result<()> {
         self.flush()
+    }
+
+    fn on_thread_complete(&mut self) -> paraseq::Result<()> {
+        self.processor.finish()
     }
 }
 
@@ -332,7 +340,7 @@ fn process_cbq<P: SeqProcessor>(
                     if result.is_err() {
                         *state.lock() = None;
                     }
-                    result
+                    result.and_then(|()| seqs.processor.finish())
                 })
             })
             .collect();

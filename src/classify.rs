@@ -3,48 +3,111 @@ use crate::io::{
     resolve_targets, validate_index_output,
 };
 use crate::kmers::{Kdust, KmerVec, Kmers};
+use crate::shards::build::{Merge, Staging};
+use crate::shards::{SHARDS, shard};
 use crate::{
     FixedRapidHasher, IndexKind, Input, ProcessingStats, RapidHashSet, SeqProcessor,
-    check_index_complexity, complexity_info_line, format_bp, format_bp_per_sec,
+    check_index_complexity, complexity_info_line, format_bp, format_bp_per_sec, read_index_entries,
+    validate_k_s,
 };
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
+use rayon::prelude::*;
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::File;
 use std::hash::Hash;
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 // Index header constants and metadata
 use crate::INDEX_MAGIC;
-const CLASSIFICATION_INDEX_VERSION: u8 = 1;
-/// Maximum groups representable by a u128 bitmask
-pub const MAX_GROUPS: usize = 128;
+// Header, group names and shard counts, then each shard's (k-mer, mask) entries by k-mer,
+// `ceil(k/4)` and `ceil(groups/8)` bytes wide
+const CLASSIFICATION_INDEX_VERSION: u8 = 2;
+/// One bit per group bitmask
+pub type GroupMask = u128;
+pub const MAX_GROUPS: usize = GroupMask::BITS as usize;
 // magic, kind, version, k, s, num_groups, complexity (kdust)
 type ClassificationIndexHeader = ([u8; 4], u8, u8, u8, u8, u8, f32);
 
-/// Classification index mapping k-mers to group bitmasks (up to 128 groups)
+type GroupShard<K> = HashMap<K, GroupMask, FixedRapidHasher>;
+
+impl<K: Eq + Hash> Merge<(K, GroupMask)> for GroupShard<K> {
+    fn merge(&mut self, entries: &mut Vec<(K, GroupMask)>) {
+        for (kmer, bits) in entries.drain(..) {
+            *self.entry(kmer).or_insert(0) |= bits;
+        }
+    }
+}
+
+/// K-mer group masks by `shard`
+#[derive(Clone)]
+pub struct GroupMap<K>(Vec<GroupShard<K>>);
+
+impl<K> Default for GroupMap<K> {
+    fn default() -> Self {
+        Self((0..SHARDS).map(|_| HashMap::default()).collect())
+    }
+}
+
+impl<K> GroupMap<K> {
+    pub fn len(&self) -> usize {
+        self.0.iter().map(HashMap::len).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(HashMap::is_empty)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &GroupMask)> {
+        self.0.iter().flat_map(|shard| shard.iter())
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&K, &mut GroupMask) -> bool) {
+        for shard in &mut self.0 {
+            shard.retain(&mut keep);
+        }
+    }
+}
+
+impl<K: Copy + Into<u128> + Eq + Hash> GroupMap<K> {
+    pub fn get(&self, key: &K) -> Option<&GroupMask> {
+        self.0[shard(*key)].get(key)
+    }
+}
+
+impl<K: Copy + Into<u128> + Eq + Hash> FromIterator<(K, GroupMask)> for GroupMap<K> {
+    fn from_iter<I: IntoIterator<Item = (K, GroupMask)>>(entries: I) -> Self {
+        let mut map = Self::default();
+        for (kmer, bits) in entries {
+            map.0[shard(kmer)].insert(kmer, bits);
+        }
+        map
+    }
+}
+
+/// K-mer group masks for up to `MAX_GROUPS` groups
 #[derive(Clone)]
 pub enum ClassificationIndex {
-    U64(HashMap<u64, u128, FixedRapidHasher>),
-    U128(HashMap<u128, u128, FixedRapidHasher>),
+    U64(GroupMap<u64>),
+    U128(GroupMap<u128>),
 }
 
 impl ClassificationIndex {
-    fn new(kmer_length: u8) -> Self {
+    pub(crate) fn empty(kmer_length: u8) -> Self {
         if kmer_length <= 32 {
-            Self::U64(HashMap::with_hasher(FixedRapidHasher))
+            Self::U64(GroupMap::default())
         } else {
-            Self::U128(HashMap::with_hasher(FixedRapidHasher))
+            Self::U128(GroupMap::default())
         }
     }
 
     pub fn len(&self) -> usize {
         match self {
-            ClassificationIndex::U64(m) => m.len(),
-            ClassificationIndex::U128(m) => m.len(),
+            Self::U64(map) => map.len(),
+            Self::U128(map) => map.len(),
         }
     }
 
@@ -56,18 +119,12 @@ impl ClassificationIndex {
 /// Remove k-mers shared across groups, keeping only group-unique k-mers
 /// Returns how many shared k-mers were removed
 pub(crate) fn apply_discriminatory_filter(index: &mut ClassificationIndex) -> usize {
+    let before = index.len();
     match index {
-        ClassificationIndex::U64(map) => {
-            let before = map.len();
-            map.retain(|_, bitmask| bitmask.count_ones() == 1);
-            before - map.len()
-        }
-        ClassificationIndex::U128(map) => {
-            let before = map.len();
-            map.retain(|_, bitmask| bitmask.count_ones() == 1);
-            before - map.len()
-        }
+        ClassificationIndex::U64(map) => map.retain(|_, bitmask| bitmask.count_ones() == 1),
+        ClassificationIndex::U128(map) => map.retain(|_, bitmask| bitmask.count_ones() == 1),
     }
+    before - index.len()
 }
 
 // Classification result types
@@ -75,7 +132,7 @@ pub(crate) fn apply_discriminatory_filter(index: &mut ClassificationIndex) -> us
 pub(crate) enum Classification {
     Unclassified,
     Classified(usize),
-    Ambiguous(u128),
+    Ambiguous(GroupMask),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -121,15 +178,46 @@ pub struct ClassifyConfig {
     pub quiet: bool,
 }
 
+type GroupStaging<K> = Staging<(K, GroupMask), GroupShard<K>>;
+
+#[derive(Clone)]
+enum ClassificationStaging {
+    U64(GroupStaging<u64>),
+    U128(GroupStaging<u128>),
+}
+
+impl ClassificationStaging {
+    fn new(kmer_length: u8) -> Self {
+        if kmer_length <= 32 {
+            Self::U64(Staging::new())
+        } else {
+            Self::U128(Staging::new())
+        }
+    }
+
+    fn group_counts(&self, group_bit: GroupMask) -> (usize, usize) {
+        match self {
+            Self::U64(staging) => group_counts(staging, group_bit),
+            Self::U128(staging) => group_counts(staging, group_bit),
+        }
+    }
+
+    fn into_index(self) -> ClassificationIndex {
+        match self {
+            Self::U64(staging) => ClassificationIndex::U64(GroupMap(staging.into_shards())),
+            Self::U128(staging) => ClassificationIndex::U128(GroupMap(staging.into_shards())),
+        }
+    }
+}
+
 /// Collect k-mers from one group's sequence file
 #[derive(Clone)]
 struct GroupKmerProcessor {
     kmers: Kmers,
     kdust: Kdust,
-    group_bit: u128,
+    group_bit: GroupMask,
 
-    local_map: ClassificationIndex,
-    global_map: Arc<Mutex<ClassificationIndex>>,
+    staging: ClassificationStaging,
 
     /// Source name for `--individual` group-cap errors
     source: String,
@@ -144,8 +232,8 @@ impl GroupKmerProcessor {
         kmer_length: u8,
         smer_length: u8,
         kdust: Kdust,
-        group_bit: u128,
-        global_map: Arc<Mutex<ClassificationIndex>>,
+        group_bit: GroupMask,
+        staging: ClassificationStaging,
         individual_names: Option<Arc<Mutex<Vec<String>>>>,
         source: String,
     ) -> Self {
@@ -153,8 +241,7 @@ impl GroupKmerProcessor {
             kmers: Kmers::new(kmer_length, smer_length),
             kdust,
             group_bit,
-            local_map: ClassificationIndex::new(kmer_length),
-            global_map,
+            staging,
             source,
             individual_names,
         }
@@ -175,7 +262,7 @@ impl SeqProcessor for GroupKmerProcessor {
                     .into());
                 }
                 names.push(String::from_utf8_lossy(id).to_string());
-                1u128 << (names.len() - 1)
+                1 << (names.len() - 1)
             }
             None => self.group_bit,
         };
@@ -183,49 +270,53 @@ impl SeqProcessor for GroupKmerProcessor {
         let kmers = self.kmers.pool(seqs);
         self.kdust.retain(kmers, None);
 
-        match (&*kmers, &mut self.local_map) {
-            (KmerVec::U64(kmers), ClassificationIndex::U64(map)) => {
-                merge_group_bits(kmers.iter().map(|&kmer| (kmer, group_bit)), map)
+        match (&*kmers, &mut self.staging) {
+            (KmerVec::U64(kmers), ClassificationStaging::U64(staging)) => {
+                stage_group(staging, kmers, group_bit);
             }
-            (KmerVec::U128(kmers), ClassificationIndex::U128(map)) => {
-                merge_group_bits(kmers.iter().map(|&kmer| (kmer, group_bit)), map)
+            (KmerVec::U128(kmers), ClassificationStaging::U128(staging)) => {
+                stage_group(staging, kmers, group_bit);
             }
-            _ => unreachable!("k-mer width does not match index"),
+            _ => unreachable!("k-mer width does not match shards"),
         }
-
         Ok(())
     }
 
-    fn flush(&mut self) -> paraseq::Result<()> {
-        match (&mut self.local_map, &mut *self.global_map.lock()) {
-            (ClassificationIndex::U64(local), ClassificationIndex::U64(global)) => {
-                merge_group_bits(local.drain(), global)
-            }
-            (ClassificationIndex::U128(local), ClassificationIndex::U128(global)) => {
-                merge_group_bits(local.drain(), global)
-            }
-            _ => unreachable!("k-mer width does not match index"),
+    fn finish(&mut self) -> paraseq::Result<()> {
+        match &mut self.staging {
+            ClassificationStaging::U64(staging) => staging.finish(),
+            ClassificationStaging::U128(staging) => staging.finish(),
         }
         Ok(())
     }
 }
 
-fn merge_group_bits<K: Eq + Hash>(
-    entries: impl IntoIterator<Item = (K, u128)>,
-    map: &mut HashMap<K, u128, FixedRapidHasher>,
+fn stage_group<K: Copy + Into<u128> + Eq + Hash>(
+    staging: &mut GroupStaging<K>,
+    kmers: &[K],
+    group_bit: GroupMask,
 ) {
-    for (kmer, bits) in entries {
-        *map.entry(kmer).or_insert(0) |= bits;
+    for &kmer in kmers {
+        staging.push(kmer, (kmer, group_bit));
     }
 }
 
-fn group_counts<K>(map: &HashMap<K, u128, FixedRapidHasher>, group_bit: u128) -> (usize, usize) {
-    map.values().fold((0, 0), |(total, unique), &bits| {
-        (
-            total + usize::from(bits & group_bit != 0),
-            unique + usize::from(bits == group_bit),
-        )
-    })
+fn group_counts<K: Send>(staging: &GroupStaging<K>, group_bit: GroupMask) -> (usize, usize) {
+    staging
+        .shards()
+        .par_iter()
+        .map(|shard| {
+            shard
+                .lock()
+                .values()
+                .fold((0, 0), |(total, unique), &bits| {
+                    (
+                        total + usize::from(bits & group_bit != 0),
+                        unique + usize::from(bits == group_bit),
+                    )
+                })
+        })
+        .reduce(|| (0, 0), |(a, b), (c, d)| (a + c, b + d))
 }
 
 /// Build an in-memory classification index from target groups
@@ -258,7 +349,7 @@ pub(crate) fn build_classification_index(
         );
     }
 
-    let global_map = Arc::new(Mutex::new(ClassificationIndex::new(kmer_length)));
+    let staging = ClassificationStaging::new(kmer_length);
 
     let kdust = Kdust::from_threshold(complexity, kmer_length);
 
@@ -268,16 +359,16 @@ pub(crate) fn build_classification_index(
             kmer_length,
             smer_length,
             kdust,
-            Arc::clone(&global_map),
+            staging.clone(),
             quiet,
         )?;
-        return Ok((finish_index(global_map, quiet), names));
+        return Ok((finish_index(staging.into_index(), quiet), names));
     }
 
     let group_names: Vec<String> = groups.iter().map(|g| g.name.clone()).collect();
 
     for (group_idx, group) in groups.iter().enumerate() {
-        let group_bit = 1u128 << group_idx;
+        let group_bit: GroupMask = 1 << group_idx;
         let mut stats = ProcessingStats::default();
         for group_file in &group.files {
             let processor = GroupKmerProcessor::new(
@@ -285,7 +376,7 @@ pub(crate) fn build_classification_index(
                 smer_length,
                 kdust,
                 group_bit,
-                Arc::clone(&global_map),
+                staging.clone(),
                 None,
                 String::new(),
             );
@@ -300,10 +391,7 @@ pub(crate) fn build_classification_index(
         }
 
         if !quiet {
-            let (group_kmers, unique_kmers) = match &*global_map.lock() {
-                ClassificationIndex::U64(map) => group_counts(map, group_bit),
-                ClassificationIndex::U128(map) => group_counts(map, group_bit),
-            };
+            let (group_kmers, unique_kmers) = staging.group_counts(group_bit);
             eprintln!(
                 "  [{}] {} ({} file{}): {} seqs ({}), {} k-mers ({} unique)",
                 group_idx,
@@ -318,17 +406,14 @@ pub(crate) fn build_classification_index(
         }
     }
 
-    Ok((finish_index(global_map, quiet), group_names))
+    Ok((finish_index(staging.into_index(), quiet), group_names))
 }
 
-/// Unwrap accumulated k-mer maps into a classification index
-fn finish_index(global_map: Arc<Mutex<ClassificationIndex>>, quiet: bool) -> ClassificationIndex {
-    let index = Arc::into_inner(global_map).unwrap().into_inner();
-
+fn finish_index(index: ClassificationIndex, quiet: bool) -> ClassificationIndex {
     if !quiet {
         let shared = match &index {
-            ClassificationIndex::U64(m) => m.values().filter(|v| v.count_ones() > 1).count(),
-            ClassificationIndex::U128(m) => m.values().filter(|v| v.count_ones() > 1).count(),
+            ClassificationIndex::U64(m) => m.iter().filter(|(_, v)| v.count_ones() > 1).count(),
+            ClassificationIndex::U128(m) => m.iter().filter(|(_, v)| v.count_ones() > 1).count(),
         };
         eprintln!(
             "Index: {} total k-mers, {} shared across groups",
@@ -347,7 +432,7 @@ fn build_individual_groups(
     kmer_length: u8,
     smer_length: u8,
     kdust: Kdust,
-    global_map: Arc<Mutex<ClassificationIndex>>,
+    staging: ClassificationStaging,
     quiet: bool,
 ) -> Result<Vec<String>> {
     let [group] = groups else {
@@ -369,7 +454,7 @@ fn build_individual_groups(
         smer_length,
         kdust,
         0,
-        global_map,
+        staging,
         Some(Arc::clone(&names)),
         group.name.clone(),
     );
@@ -473,29 +558,50 @@ fn save_index(
     let names_bytes = wincode::serialize(&group_names).context("Failed to encode group names")?;
     writer.write_all(&names_bytes)?;
 
-    let count = index.len() as u64;
-    let count_bytes = wincode::serialize(&count).context("Failed to encode entry count")?;
-    writer.write_all(&count_bytes)?;
-
-    let kmer_bytes = (kmer_length as usize).div_ceil(4); // ceil(k / 4)
+    let widths = (kmer_bytes(kmer_length), mask_bytes(group_names.len()));
     match index {
-        ClassificationIndex::U64(map) => {
-            for (&kmer, &bitmask) in map {
-                let kmer_le = kmer.to_le_bytes();
-                writer.write_all(&kmer_le[..kmer_bytes])?;
-                writer.write_all(&bitmask.to_le_bytes())?;
-            }
-        }
-        ClassificationIndex::U128(map) => {
-            for (&kmer, &bitmask) in map {
-                let kmer_le = kmer.to_le_bytes();
-                writer.write_all(&kmer_le[..kmer_bytes])?;
-                writer.write_all(&bitmask.to_le_bytes())?;
-            }
+        ClassificationIndex::U64(map) => write_groups(&mut writer, map, widths)?,
+        ClassificationIndex::U128(map) => write_groups(&mut writer, map, widths)?,
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+fn kmer_bytes(kmer_length: u8) -> usize {
+    (kmer_length as usize).div_ceil(4)
+}
+
+fn mask_bytes(num_groups: usize) -> usize {
+    num_groups.div_ceil(8)
+}
+
+/// Write shard counts, then shards sorted by k-mer, encoding a batch of shards in parallel
+fn write_groups<K: Copy + Ord + Into<u128> + Sync>(
+    writer: &mut impl Write,
+    map: &GroupMap<K>,
+    (kmer_bytes, mask_bytes): (usize, usize),
+) -> Result<()> {
+    let counts: [u64; SHARDS] = std::array::from_fn(|i| map.0[i].len() as u64);
+    writer.write_all(&wincode::serialize(&counts).context("Failed to encode shard counts")?)?;
+    for shards in map.0.chunks(rayon::current_num_threads()) {
+        let encoded: Vec<Vec<u8>> = shards
+            .par_iter()
+            .map(|shard| {
+                let mut entries: Vec<(K, GroupMask)> =
+                    shard.iter().map(|(&k, &m)| (k, m)).collect();
+                entries.sort_unstable_by_key(|&(kmer, _)| kmer);
+                let mut bytes = Vec::with_capacity(entries.len() * (kmer_bytes + mask_bytes));
+                for (kmer, mask) in entries {
+                    bytes.extend_from_slice(&kmer.into().to_le_bytes()[..kmer_bytes]);
+                    bytes.extend_from_slice(&mask.to_le_bytes()[..mask_bytes]);
+                }
+                bytes
+            })
+            .collect();
+        for bytes in encoded {
+            writer.write_all(&bytes)?;
         }
     }
-
-    writer.flush()?;
     Ok(())
 }
 
@@ -523,8 +629,9 @@ pub fn print_classification_index_info(path: &Path) -> Result<()> {
             group_names.len()
         ));
     }
-    let count: u64 =
-        wincode::deserialize_from(&mut reader).context("Failed to decode entry count")?;
+    let counts: [u64; SHARDS] =
+        wincode::deserialize_from(&mut reader).context("Failed to decode shard counts")?;
+    let count: u64 = counts.iter().sum();
 
     println!("Index information:");
     println!("  Format: classify");
@@ -543,12 +650,13 @@ pub fn print_classification_index_info(path: &Path) -> Result<()> {
 pub fn load_classification_index(
     path: &Path,
 ) -> Result<(ClassificationIndex, Vec<String>, u8, u8, f32)> {
-    let file_bytes =
-        fs::read(path).with_context(|| format!("Failed to open index file: {}", path.display()))?;
-    let mut cursor = wincode::io::Cursor::new(file_bytes.as_slice());
+    let file = File::open(path)
+        .with_context(|| format!("Failed to open index file: {}", path.display()))?;
+    let file_len = file.metadata()?.len();
+    let mut reader = BufReader::new(file);
 
     let header: ClassificationIndexHeader =
-        wincode::deserialize_from(&mut cursor).context("Failed to decode index header")?;
+        wincode::deserialize_from(&mut reader).context("Failed to decode index header")?;
     let (magic, kind, format_version, kmer_length, smer_length, num_groups, complexity) = header;
 
     if &magic != INDEX_MAGIC || IndexKind::from_byte(kind) != Some(IndexKind::Classify) {
@@ -567,7 +675,7 @@ pub fn load_classification_index(
     }
 
     let group_names: Vec<String> =
-        wincode::deserialize_from(&mut cursor).context("Failed to decode group names")?;
+        wincode::deserialize_from(&mut reader).context("Failed to decode group names")?;
 
     if group_names.len() != num_groups as usize {
         return Err(anyhow::anyhow!(
@@ -577,66 +685,72 @@ pub fn load_classification_index(
         ));
     }
 
-    let count_u64: u64 =
-        wincode::deserialize_from(&mut cursor).context("Failed to decode entry count")?;
-    let count = usize::try_from(count_u64)
-        .with_context(|| format!("Entry count is too large for this platform: {count_u64}"))?;
+    let counts: [u64; SHARDS] =
+        wincode::deserialize_from(&mut reader).context("Failed to decode shard counts")?;
 
-    let kmer_bytes = (kmer_length as usize).div_ceil(4);
-    let entry_size = kmer_bytes + 16; // k-mer bytes + group bitmask (u128)
-
-    let raw_data = &file_bytes[cursor.position()..];
-
-    let expected_size = count * entry_size;
-    if raw_data.len() < expected_size {
-        return Err(anyhow::anyhow!(
-            "Index file truncated: expected {} bytes of entries, got {}",
-            expected_size,
-            raw_data.len()
-        ));
+    validate_k_s(kmer_length, smer_length)?;
+    anyhow::ensure!(
+        num_groups as usize <= MAX_GROUPS,
+        "Index has {num_groups} groups, more than {MAX_GROUPS}"
+    );
+    let widths = (kmer_bytes(kmer_length), mask_bytes(num_groups as usize));
+    let entry_size = (widths.0 + widths.1) as u64;
+    let mut offset = reader.stream_position()?;
+    let available = file_len.saturating_sub(offset);
+    let mut remaining = available;
+    let mut shards = Vec::with_capacity(SHARDS);
+    for count in counts {
+        anyhow::ensure!(
+            count <= remaining / entry_size,
+            "Index file truncated: {} entries of {entry_size} bytes, {available} bytes available",
+            counts.iter().sum::<u64>()
+        );
+        remaining -= count * entry_size;
+        shards.push((offset, usize::try_from(count)?));
+        offset += count * entry_size;
     }
 
     let index = if kmer_length <= 32 {
-        let mut map: HashMap<u64, u128, FixedRapidHasher> =
-            HashMap::with_capacity_and_hasher(count, FixedRapidHasher);
-        for i in 0..count {
-            let offset = i * entry_size;
-            let mut kmer_buf = [0u8; 8];
-            kmer_buf[..kmer_bytes].copy_from_slice(&raw_data[offset..offset + kmer_bytes]);
-            let kmer = u64::from_le_bytes(kmer_buf);
-
-            let bitmask_offset = offset + kmer_bytes;
-            let bitmask = u128::from_le_bytes(
-                raw_data[bitmask_offset..bitmask_offset + 16]
-                    .try_into()
-                    .unwrap(),
-            );
-
-            map.insert(kmer, bitmask);
-        }
-        ClassificationIndex::U64(map)
+        ClassificationIndex::U64(read_groups(path, &shards, widths, u64::from_le_bytes)?)
     } else {
-        let mut map: HashMap<u128, u128, FixedRapidHasher> =
-            HashMap::with_capacity_and_hasher(count, FixedRapidHasher);
-        for i in 0..count {
-            let offset = i * entry_size;
-            let mut kmer_buf = [0u8; 16];
-            kmer_buf[..kmer_bytes].copy_from_slice(&raw_data[offset..offset + kmer_bytes]);
-            let kmer = u128::from_le_bytes(kmer_buf);
-
-            let bitmask_offset = offset + kmer_bytes;
-            let bitmask = u128::from_le_bytes(
-                raw_data[bitmask_offset..bitmask_offset + 16]
-                    .try_into()
-                    .unwrap(),
-            );
-
-            map.insert(kmer, bitmask);
-        }
-        ClassificationIndex::U128(map)
+        ClassificationIndex::U128(read_groups(path, &shards, widths, u128::from_le_bytes)?)
     };
 
     Ok((index, group_names, kmer_length, smer_length, complexity))
+}
+
+/// Read shards in parallel, each into a table of exact size
+fn read_groups<K: Copy + Into<u128> + Eq + Hash + Send, const N: usize>(
+    path: &Path,
+    shards: &[(u64, usize)],
+    (kmer_bytes, mask_bytes): (usize, usize),
+    decode: impl Fn([u8; N]) -> K + Sync,
+) -> Result<GroupMap<K>> {
+    let maps = shards
+        .par_iter()
+        .enumerate()
+        .map(|(index, &(offset, count))| {
+            let mut file = File::open(path)?;
+            file.seek(SeekFrom::Start(offset))?;
+            let mut map = GroupShard::with_capacity_and_hasher(count, FixedRapidHasher);
+            let (mut kmer_le, mut mask_le) = ([0; N], [0; size_of::<GroupMask>()]);
+            let mut misplaced = false;
+            read_index_entries(file, count, kmer_bytes + mask_bytes, |entry| {
+                kmer_le[..kmer_bytes].copy_from_slice(&entry[..kmer_bytes]);
+                mask_le[..mask_bytes].copy_from_slice(&entry[kmer_bytes..]);
+                let kmer = decode(kmer_le);
+                misplaced |= shard(kmer) != index;
+                map.insert(kmer, GroupMask::from_le_bytes(mask_le));
+            })
+            .context("Failed to read classification index entry")?;
+            anyhow::ensure!(
+                !misplaced,
+                "Classification index has k-mers in the wrong shard"
+            );
+            Ok(map)
+        })
+        .collect::<Result<_>>()?;
+    Ok(GroupMap(maps))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -741,7 +855,9 @@ impl Classifier {
             .iter()
             .enumerate()
             .filter(|&(_, &h)| h >= required)
-            .fold(0u128, |groups, (group_idx, _)| groups | 1 << group_idx);
+            .fold(0, |groups: GroupMask, (group_idx, _)| {
+                groups | 1 << group_idx
+            });
         match groups.count_ones() {
             0 => Classification::Unclassified,
             1 => Classification::Classified(groups.trailing_zeros() as usize),
@@ -751,9 +867,9 @@ impl Classifier {
 }
 
 /// Count hit k-mers, returning None after `stop` groups reach `pass`
-fn count_hits<T: Copy + Eq + Hash>(
+fn count_hits<T: Copy + Into<u128> + Eq + Hash>(
     kmers: &[T],
-    index: &HashMap<T, u128, FixedRapidHasher>,
+    index: &GroupMap<T>,
     seen: &mut RapidHashSet<T>,
     dedup: bool,
     hits: &mut [u64],
@@ -780,7 +896,7 @@ fn count_hits<T: Copy + Eq + Hash>(
 }
 
 /// Group indices set in a bitmask, ascending
-fn set_bits(mut mask: u128) -> impl Iterator<Item = usize> {
+fn set_bits(mut mask: GroupMask) -> impl Iterator<Item = usize> {
     std::iter::from_fn(move || {
         (mask != 0).then(|| {
             let group_idx = mask.trailing_zeros() as usize;
@@ -861,7 +977,7 @@ impl ClassifyOutput {
         seq_len: u64,
         total_kmers: usize,
         classification: Classification,
-        hits: &[u64; 128],
+        hits: &[u64; MAX_GROUPS],
     ) {
         let (group_names, sample_name, local) = match self {
             Self::Summary { local, .. } => {
@@ -1312,10 +1428,10 @@ mod tests {
                 unreachable!()
             };
             for &kmer in kmers.iter() {
-                *map.entry(kmer).or_insert(0) |= 1u128 << group_idx;
+                *map.entry(kmer).or_insert(0) |= 1 << group_idx;
             }
         }
-        Arc::new(ClassificationIndex::U64(map))
+        Arc::new(ClassificationIndex::U64(map.into_iter().collect()))
     }
 
     #[test]

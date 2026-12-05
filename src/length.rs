@@ -278,13 +278,8 @@ pub fn run_lenhist(config: &LengthHistogramConfig) -> Result<()> {
             eprintln!("Groups: none (target filtering disabled, single \"all\" bucket)");
         }
         // Degenerate 1-group "all" setup; the index is never queried in this mode
-        let empty_index = if config.kmer_length <= 32 {
-            ClassificationIndex::U64(HashMap::with_hasher(crate::FixedRapidHasher))
-        } else {
-            ClassificationIndex::U128(HashMap::with_hasher(crate::FixedRapidHasher))
-        };
         (
-            empty_index,
+            ClassificationIndex::empty(config.kmer_length),
             vec![ALL_LABEL.to_string()],
             config.kmer_length,
             config.smer_length,

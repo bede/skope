@@ -1,9 +1,10 @@
 use crate::kmers::{FracMinHash, Kdust, KmerVec, Kmers};
+use crate::shards::shard;
 use crate::stats::{WILSON_Z_95, normal_survival, wilson_interval};
 use crate::{
     DEFAULT_KMER_LENGTH, DEFAULT_SMER_LENGTH, FixedRapidHasher, INDEX_MAGIC, IndexKind, Input,
     ProcessingStats, RapidHashSet, SeqProcessor, check_index_complexity, format_bp, process_stream,
-    validate_complexity, validate_fraction, validate_k_s,
+    read_index_entries, validate_complexity, validate_fraction, validate_k_s,
 };
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
@@ -72,10 +73,6 @@ impl KmerSet {
         }
     }
 
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     fn extend(&mut self, other: &KmerSet) {
         match (self, other) {
             (KmerSet::U64(a), KmerSet::U64(b)) => a.extend(b.iter().copied()),
@@ -83,21 +80,86 @@ impl KmerSet {
             _ => panic!("Cannot extend KmerSet: mismatched variants"),
         }
     }
+}
 
-    /// Remove all k-mers from --background stream, returning count
-    fn retain_not_in(&mut self, other: &KmerSet) -> usize {
+/// Distinct k-mers sorted by shard then k-mer
+#[derive(Debug, Clone)]
+struct TargetValues<T>(Vec<T>);
+
+impl<T: Copy + Ord + Into<u128>> TargetValues<T> {
+    fn key(value: T) -> (usize, T) {
+        (shard(value), value)
+    }
+
+    fn new(mut values: Vec<T>) -> Self {
+        if !values.is_sorted_by_key(|&value| Self::key(value)) {
+            values.sort_unstable_by_key(|&value| Self::key(value));
+        }
+        values.dedup();
+        Self(values)
+    }
+
+    fn from_sorted(values: Vec<T>) -> Option<Self> {
+        values
+            .is_sorted_by(|&a, &b| Self::key(a) < Self::key(b))
+            .then_some(Self(values))
+    }
+
+    /// Join shards of distinct sorted k-mers, freeing each once copied
+    #[cfg(feature = "cli")]
+    fn from_shards(shards: Vec<Vec<T>>) -> Self {
+        let mut values = Vec::with_capacity(shards.iter().map(Vec::len).sum());
+        for shard in shards {
+            values.extend_from_slice(&shard);
+        }
+        Self(values)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        self.0.iter()
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn contains(&self, value: &T) -> bool {
+        self.0
+            .binary_search_by_key(&Self::key(*value), |&value| Self::key(value))
+            .is_ok()
+    }
+
+    fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
+        self.0.retain(keep);
+    }
+}
+
+#[derive(Debug, Clone)]
+enum TargetKmers {
+    U64(TargetValues<u64>),
+    U128(TargetValues<u128>),
+}
+
+impl TargetKmers {
+    fn len(&self) -> usize {
+        match self {
+            Self::U64(values) => values.len(),
+            Self::U128(values) => values.len(),
+        }
+    }
+
+    fn append(&mut self, other: Self) {
         match (self, other) {
-            (KmerSet::U64(a), KmerSet::U64(b)) => {
-                let before = a.len();
-                a.retain(|s| !b.contains(s));
-                before - a.len()
-            }
-            (KmerSet::U128(a), KmerSet::U128(b)) => {
-                let before = a.len();
-                a.retain(|s| !b.contains(s));
-                before - a.len()
-            }
-            _ => panic!("Cannot mask KmerSet: mismatched variants"),
+            (Self::U64(a), Self::U64(mut b)) => a.0.append(&mut b.0),
+            (Self::U128(a), Self::U128(mut b)) => a.0.append(&mut b.0),
+            _ => unreachable!("record k-mers must have matching widths"),
+        }
+    }
+
+    fn sort_dedup(self) -> Self {
+        match self {
+            Self::U64(values) => Self::U64(TargetValues::new(values.0)),
+            Self::U128(values) => Self::U128(TargetValues::new(values.0)),
         }
     }
 }
@@ -142,28 +204,16 @@ impl PositionedKmers {
         }
     }
 
-    fn retain_in_set(&mut self, kmers: &KmerSet) {
+    fn retain_in_set(&mut self, kmers: &TargetKmers) {
         match (self, kmers) {
-            (PositionedKmers::U64(entries), KmerSet::U64(set)) => {
+            (PositionedKmers::U64(entries), TargetKmers::U64(set)) => {
                 entries.retain(|(kmer, _)| set.contains(kmer));
             }
-            (PositionedKmers::U128(entries), KmerSet::U128(set)) => {
+            (PositionedKmers::U128(entries), TargetKmers::U128(set)) => {
                 entries.retain(|(kmer, _)| set.contains(kmer));
             }
             (PositionedKmers::Empty, _) => {}
             _ => panic!("Cannot filter PositionedKmers: mismatched variants"),
-        }
-    }
-
-    fn positions(&self) -> Vec<usize> {
-        match self {
-            PositionedKmers::U64(entries) => {
-                entries.iter().map(|(_, position)| *position).collect()
-            }
-            PositionedKmers::U128(entries) => {
-                entries.iter().map(|(_, position)| *position).collect()
-            }
-            PositionedKmers::Empty => Vec::new(),
         }
     }
 
@@ -180,8 +230,7 @@ impl PositionedKmers {
 struct TargetInfo {
     name: String,
     length: usize,
-    kmers: KmerSet,
-    kmer_positions: Vec<usize>,
+    kmers: TargetKmers,
     positioned_kmers: PositionedKmers,
 }
 
@@ -276,14 +325,8 @@ impl SeqProcessor for TargetsProcessor {
 
         // Build unique k-mer set for this target
         let kmers = match &*values {
-            KmerVec::U64(vec) => {
-                let set: RapidHashSet<u64> = vec.iter().copied().collect();
-                KmerSet::U64(set)
-            }
-            KmerVec::U128(vec) => {
-                let set: RapidHashSet<u128> = vec.iter().copied().collect();
-                KmerSet::U128(set)
-            }
+            KmerVec::U64(vec) => TargetKmers::U64(TargetValues::new(vec.clone())),
+            KmerVec::U128(vec) => TargetKmers::U128(TargetValues::new(vec.clone())),
         };
 
         let positioned_kmers = if self.collect_positions {
@@ -305,24 +348,13 @@ impl SeqProcessor for TargetsProcessor {
             PositionedKmers::Empty
         };
 
-        let kmer_positions = if self.collect_positions {
-            self.positions.clone()
-        } else {
-            Vec::new()
-        };
-
         self.targets.lock().push(TargetInfo {
             name: String::from_utf8_lossy(id).to_string(),
             length: seqs.iter().map(|seq| seq.len()).sum(),
             kmers,
-            kmer_positions,
             positioned_kmers,
         });
 
-        Ok(())
-    }
-
-    fn flush(&mut self) -> paraseq::Result<()> {
         Ok(())
     }
 }
@@ -337,18 +369,17 @@ fn merge_targets(targets: Vec<TargetInfo>, name: String) -> Result<TargetInfo> {
     let mut merged = iter.next().unwrap();
     merged.name = name;
 
+    let needs_dedup = iter.len() > 0;
     for t in iter {
         let offset = merged.length;
         let mut positioned_kmers = t.positioned_kmers;
         positioned_kmers.offset_positions(offset);
-        merged.kmers.extend(&t.kmers);
-        merged.kmer_positions.extend(
-            t.kmer_positions
-                .into_iter()
-                .map(|position| position + offset),
-        );
+        merged.kmers.append(t.kmers);
         merged.positioned_kmers.extend(positioned_kmers);
         merged.length += t.length;
+    }
+    if needs_dedup {
+        merged.kmers = merged.kmers.sort_dedup();
     }
 
     Ok(merged)
@@ -373,7 +404,7 @@ fn group_targets(
 fn empty_targets_warning(targets: &[TargetInfo]) -> Option<String> {
     let empty: Vec<&str> = targets
         .iter()
-        .filter(|t| t.kmers.is_empty())
+        .filter(|t| t.kmers.len() == 0)
         .map(|t| t.name.as_str())
         .collect();
     if empty.is_empty() {
@@ -741,8 +772,8 @@ fn calculate_containment_statistics(
 
             // Collect abundances for all unique k-mers in this target
             match (&target.kmers, abundance_map) {
-                (KmerSet::U64(set), AbundanceMap::U64(map)) => {
-                    for &kmer in set {
+                (TargetKmers::U64(set), AbundanceMap::U64(map)) => {
+                    for &kmer in set.iter() {
                         let abundance = map.get(&kmer).copied().unwrap_or(0);
                         abundances.push(abundance);
                         if abundance > 0 {
@@ -750,8 +781,8 @@ fn calculate_containment_statistics(
                         }
                     }
                 }
-                (KmerSet::U128(set), AbundanceMap::U128(map)) => {
-                    for &kmer in set {
+                (TargetKmers::U128(set), AbundanceMap::U128(map)) => {
+                    for &kmer in set.iter() {
                         let abundance = map.get(&kmer).copied().unwrap_or(0);
                         abundances.push(abundance);
                         if abundance > 0 {
@@ -759,7 +790,7 @@ fn calculate_containment_statistics(
                         }
                     }
                 }
-                _ => panic!("Mismatch between KmerSet and AbundanceMap types"),
+                _ => unreachable!("k-mer width does not match abundance map"),
             }
 
             let containment1 = if target_kmers > 0 {
@@ -891,19 +922,21 @@ fn counted_summary(label: &str, stats: &ProcessingStats, found: usize, total: us
 }
 
 /// Combined set of every target's k-mers
-fn build_union(targets: &[TargetInfo], kmer_length: u8) -> KmerSet {
+fn build_union(targets: &[TargetInfo], kmer_length: u8, distinct: Option<usize>) -> KmerSet {
+    let capacity =
+        distinct.unwrap_or_else(|| targets.iter().map(|t| t.kmers.len()).max().unwrap_or(0));
     if kmer_length <= 32 {
-        let mut set = RapidHashSet::default();
+        let mut set = RapidHashSet::with_capacity_and_hasher(capacity, FixedRapidHasher);
         for t in targets {
-            if let KmerSet::U64(s) = &t.kmers {
+            if let TargetKmers::U64(s) = &t.kmers {
                 set.extend(s.iter());
             }
         }
         KmerSet::U64(set)
     } else {
-        let mut set = RapidHashSet::default();
+        let mut set = RapidHashSet::with_capacity_and_hasher(capacity, FixedRapidHasher);
         for t in targets {
-            if let KmerSet::U128(s) = &t.kmers {
+            if let TargetKmers::U128(s) = &t.kmers {
                 set.extend(s.iter());
             }
         }
@@ -914,9 +947,16 @@ fn build_union(targets: &[TargetInfo], kmer_length: u8) -> KmerSet {
 /// Drop background k-mers from every target, re-syncing positions like the discriminatory filter
 fn mask_targets(targets: &mut [TargetInfo], background: &KmerSet) {
     for target in targets {
-        target.kmers.retain_not_in(background);
+        match (&mut target.kmers, background) {
+            (TargetKmers::U64(values), KmerSet::U64(removed)) => {
+                values.retain(|value| !removed.contains(value));
+            }
+            (TargetKmers::U128(values), KmerSet::U128(removed)) => {
+                values.retain(|value| !removed.contains(value));
+            }
+            _ => unreachable!("k-mer width does not match background"),
+        }
         target.positioned_kmers.retain_in_set(&target.kmers);
-        target.kmer_positions = target.positioned_kmers.positions();
     }
 }
 
@@ -935,13 +975,13 @@ fn share_kmers(
 
     for target in targets.iter() {
         match &target.kmers {
-            KmerSet::U64(set) => {
-                for &kmer in set {
+            TargetKmers::U64(set) => {
+                for &kmer in set.iter() {
                     *kmer_target_counts.entry(kmer).or_insert(0) += 1;
                 }
             }
-            KmerSet::U128(set) => {
-                for &kmer in set {
+            TargetKmers::U128(set) => {
+                for &kmer in set.iter() {
                     *kmer_target_counts_u128.entry(kmer).or_insert(0) += 1;
                 }
             }
@@ -970,10 +1010,10 @@ fn share_kmers(
     if discriminatory {
         for target in targets.iter_mut() {
             match &mut target.kmers {
-                KmerSet::U64(set) => {
+                TargetKmers::U64(set) => {
                     set.retain(|kmer| kmer_target_counts.get(kmer).is_none_or(|&count| count == 1));
                 }
-                KmerSet::U128(set) => {
+                TargetKmers::U128(set) => {
                     set.retain(|kmer| {
                         kmer_target_counts_u128
                             .get(kmer)
@@ -982,7 +1022,6 @@ fn share_kmers(
                 }
             }
             target.positioned_kmers.retain_in_set(&target.kmers);
-            target.kmer_positions = target.positioned_kmers.positions();
         }
     }
 
@@ -1025,8 +1064,9 @@ fn targets_summary(
 
 // ── Query index (.sk, kind = query) ─────────────────────────────────────────
 // Header + wincode metadata, then per target `count` raw entries of `ceil(k/4)` value
-// bytes, each with a trailing u32 position when positions are stored.
-const QUERY_INDEX_VERSION: u8 = 1;
+// bytes, each with a trailing u32 position when positions are stored. Positionless entries
+// ascend strictly by shard then k-mer
+const QUERY_INDEX_VERSION: u8 = 2;
 const QUERY_INDEX_FLAG_POSITIONS: u8 = 0b001;
 const QUERY_INDEX_FLAG_BACKGROUND: u8 = 0b010;
 
@@ -1145,13 +1185,13 @@ fn write_query_index(
             }
         } else {
             match &t.kmers {
-                KmerSet::U64(set) => {
-                    for &v in set {
+                TargetKmers::U64(set) => {
+                    for &v in set.iter() {
                         writer.write_all(&v.to_le_bytes()[..kmer_bytes])?;
                     }
                 }
-                KmerSet::U128(set) => {
-                    for &v in set {
+                TargetKmers::U128(set) => {
+                    for &v in set.iter() {
                         writer.write_all(&v.to_le_bytes()[..kmer_bytes])?;
                     }
                 }
@@ -1163,109 +1203,67 @@ fn write_query_index(
 }
 
 /// Deserialise a query index
-fn read_query_index(bytes: &[u8]) -> Result<QueryIndex> {
-    let mut cursor = wincode::io::Cursor::new(bytes);
+fn read_query_index(mut reader: impl std::io::Seek + Read, byte_len: u64) -> Result<QueryIndex> {
+    use wincode::io::std_read::ReadAdapter;
 
     let (magic, kind, version, kmer_length, smer_length, flags, n_targets, fraction, complexity): QueryIndexHeader =
-        wincode::deserialize_from(&mut cursor).context("Failed to decode query index header")?;
+        wincode::deserialize_from(ReadAdapter::new(&mut reader)).context("Failed to decode query index header")?;
     validate_query_index_header(&magic, kind, version)?;
+    validate_k_s(kmer_length, smer_length)?;
 
-    let meta: QueryIndexMeta =
-        wincode::deserialize_from(&mut cursor).context("Failed to decode query index metadata")?;
-    if meta.len() != n_targets as usize {
-        return Err(anyhow::anyhow!("Query index target count mismatch"));
-    }
+    let meta: QueryIndexMeta = wincode::deserialize_from(ReadAdapter::new(&mut reader))
+        .context("Failed to decode query index metadata")?;
+    anyhow::ensure!(
+        meta.len() == n_targets as usize,
+        "Query index target count mismatch"
+    );
 
     let has_positions = flags & QUERY_INDEX_FLAG_POSITIONS != 0;
     let kmer_bytes = (kmer_length as usize).div_ceil(4);
-    let entry = if has_positions {
-        kmer_bytes + 4
-    } else {
-        kmer_bytes
-    };
-    let raw = &bytes[cursor.position()..];
+    let entry_size = kmer_bytes + if has_positions { 4 } else { 0 };
+    let mut remaining = byte_len.saturating_sub(reader.stream_position()?);
+    for (_, _, count) in &meta {
+        anyhow::ensure!(
+            *count <= remaining / entry_size as u64,
+            "Query index truncated"
+        );
+        remaining -= count * entry_size as u64;
+    }
 
-    let read_u64 = |b: &[u8]| {
-        let mut v = [0u8; 8];
-        v[..kmer_bytes].copy_from_slice(&b[..kmer_bytes]);
-        u64::from_le_bytes(v)
-    };
-    let read_u128 = |b: &[u8]| {
-        let mut v = [0u8; 16];
-        v[..kmer_bytes].copy_from_slice(&b[..kmer_bytes]);
-        u128::from_le_bytes(v)
-    };
-
-    let mut off = 0usize;
-    let mut targets = Vec::with_capacity(n_targets as usize);
+    let mut targets = Vec::with_capacity(meta.len());
     for (name, length, count) in meta {
-        let count = count as usize;
-        let end = off + count * entry;
-        if end > raw.len() {
-            return Err(anyhow::anyhow!("Query index truncated"));
-        }
-        let block = &raw[off..end];
-        off = end;
-
-        let mut target = TargetInfo {
-            name,
-            length: length as usize,
-            kmers: if kmer_length <= 32 {
-                KmerSet::U64(RapidHashSet::default())
-            } else {
-                KmerSet::U128(RapidHashSet::default())
-            },
-            kmer_positions: Vec::new(),
-            positioned_kmers: PositionedKmers::Empty,
-        };
-
-        if has_positions {
-            let mut positions = Vec::with_capacity(count);
-            if kmer_length <= 32 {
-                let mut entries = Vec::with_capacity(count);
-                let mut set = RapidHashSet::default();
-                for i in 0..count {
-                    let e = &block[i * entry..];
-                    let v = read_u64(e);
-                    let pos = u32::from_le_bytes(e[kmer_bytes..kmer_bytes + 4].try_into().unwrap())
-                        as usize;
-                    entries.push((v, pos));
-                    positions.push(pos);
-                    set.insert(v);
-                }
-                target.kmers = KmerSet::U64(set);
-                target.positioned_kmers = PositionedKmers::U64(entries);
-            } else {
-                let mut entries = Vec::with_capacity(count);
-                let mut set = RapidHashSet::default();
-                for i in 0..count {
-                    let e = &block[i * entry..];
-                    let v = read_u128(e);
-                    let pos = u32::from_le_bytes(e[kmer_bytes..kmer_bytes + 4].try_into().unwrap())
-                        as usize;
-                    entries.push((v, pos));
-                    positions.push(pos);
-                    set.insert(v);
-                }
-                target.kmers = KmerSet::U128(set);
-                target.positioned_kmers = PositionedKmers::U128(entries);
-            }
-            target.kmer_positions = positions;
-        } else if kmer_length <= 32 {
-            let mut set = RapidHashSet::default();
-            for i in 0..count {
-                set.insert(read_u64(&block[i * entry..]));
-            }
-            target.kmers = KmerSet::U64(set);
+        let count = usize::try_from(count).context("Too many query index entries")?;
+        let (kmers, positioned_kmers) = if kmer_length <= 32 {
+            let (values, positions) = read_query_entries(
+                &mut reader,
+                count,
+                kmer_bytes,
+                has_positions,
+                u64::from_le_bytes,
+            )?;
+            (
+                TargetKmers::U64(values),
+                positions.map_or(PositionedKmers::Empty, PositionedKmers::U64),
+            )
         } else {
-            let mut set = RapidHashSet::default();
-            for i in 0..count {
-                set.insert(read_u128(&block[i * entry..]));
-            }
-            target.kmers = KmerSet::U128(set);
-        }
-
-        targets.push(target);
+            let (values, positions) = read_query_entries(
+                &mut reader,
+                count,
+                kmer_bytes,
+                has_positions,
+                u128::from_le_bytes,
+            )?;
+            (
+                TargetKmers::U128(values),
+                positions.map_or(PositionedKmers::Empty, PositionedKmers::U128),
+            )
+        };
+        targets.push(TargetInfo {
+            name,
+            length: usize::try_from(length).context("Query index target length is too large")?,
+            kmers,
+            positioned_kmers,
+        });
     }
 
     Ok(QueryIndex {
@@ -1276,6 +1274,37 @@ fn read_query_index(bytes: &[u8]) -> Result<QueryIndex> {
         complexity,
         targets,
     })
+}
+
+type QueryEntries<T> = (TargetValues<T>, Option<Vec<(T, usize)>>);
+
+fn read_query_entries<T: Copy + Into<u128> + Ord, const N: usize>(
+    reader: &mut impl Read,
+    count: usize,
+    kmer_bytes: usize,
+    has_positions: bool,
+    decode: impl Fn([u8; N]) -> T,
+) -> Result<QueryEntries<T>> {
+    let mut values = Vec::with_capacity(count);
+    let mut positions = has_positions.then(|| Vec::with_capacity(count));
+    let entry_size = kmer_bytes + if has_positions { 4 } else { 0 };
+    let mut value = [0; N];
+    read_index_entries(reader, count, entry_size, |entry| {
+        value[..kmer_bytes].copy_from_slice(&entry[..kmer_bytes]);
+        let kmer = decode(value);
+        values.push(kmer);
+        if let Some(positions) = &mut positions {
+            let pos = u32::from_le_bytes(entry[kmer_bytes..entry_size].try_into().unwrap());
+            positions.push((kmer, pos as usize));
+        }
+    })
+    .context("Failed to read query index entry")?;
+    let values = if has_positions {
+        TargetValues::new(values)
+    } else {
+        TargetValues::from_sorted(values).context("Query index entries are out of order")?
+    };
+    Ok((values, positions))
 }
 
 /// Sort containment results based on the specified sort order (per-sample sorting)
@@ -1569,7 +1598,7 @@ impl QuerySession {
             self.groups.is_empty() && self.targets.is_empty() && self.background.is_none(),
             "An index replaces targets, so must come first"
         );
-        let index = read_query_index(bytes)?;
+        let index = read_query_index(std::io::Cursor::new(bytes), bytes.len() as u64)?;
         check_index_fraction(self.options.fraction, index.fraction)?;
         check_index_complexity(self.options.complexity, index.complexity)?;
         index.require_positions(self.options.confidence)?;
@@ -1607,9 +1636,12 @@ impl QuerySession {
         anyhow::ensure!(self.prepared.is_none(), "Background must precede samples");
         self.group()?;
         let (k, s) = (self.options.kmer_length, self.options.smer_length);
-        let (union, found) = self
-            .background
-            .get_or_insert_with(|| (Arc::new(build_union(&self.targets, k)), KmerSet::new(k)));
+        let (union, found) = self.background.get_or_insert_with(|| {
+            (
+                Arc::new(build_union(&self.targets, k, None)),
+                KmerSet::new(k),
+            )
+        });
         let (counts, stats) = count_stream(Input::File(stream), union, k, s, None, on_batch)?;
         let summary = counted_summary("Background", &stats, counts.len(), union.len());
         found.extend(&counts.into_kmers());
@@ -1657,7 +1689,11 @@ impl QuerySession {
             if let Some(warning) = empty_targets_warning(&self.targets) {
                 summary = format!("{summary}\n{warning}");
             }
-            self.prepared = Some((Arc::new(build_union(&self.targets, k)), summary));
+            let retained = distinct - if discriminatory { shared } else { 0 };
+            self.prepared = Some((
+                Arc::new(build_union(&self.targets, k, Some(retained))),
+                summary,
+            ));
         }
         Ok(self
             .prepared

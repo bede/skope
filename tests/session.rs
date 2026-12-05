@@ -70,7 +70,7 @@ fn cli_build_query(targets: &Path, background: &[PathBuf], options: &QueryOption
         smer_length: options.smer_length,
         individual: options.individual,
         positions: options.confidence,
-        threads: 1,
+        threads: 4,
         output_path: Some(out.path().to_path_buf()),
         quiet: true,
         fraction: options.fraction,
@@ -227,6 +227,69 @@ fn test_session_index_matches_build_query() {
     })
     .unwrap();
     assert!(conflicting.load_index(&index).is_err());
+}
+
+/// Pseudo-random DNA from a 64-bit LCG
+fn pseudo_dna(n: usize, seed: u64) -> String {
+    let mut x = seed | 1;
+    (0..n)
+        .map(|_| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            b"ACGT"[(x >> 33) as usize & 3] as char
+        })
+        .collect()
+}
+
+#[test]
+fn test_sharded_query_index_matches_session() {
+    let dir = TempDir::new().unwrap();
+    // Repetitive records pool under the file's name, a lone record keeps its own
+    let repeat = format!("{}N{}", "A".repeat(65_536), pseudo_dna(64, 1));
+    let cases = [
+        (
+            "repeat.fa",
+            (0..36).map(|i| format!(">r{i}\n{repeat}\n")).collect(),
+        ),
+        (
+            "lone.fa",
+            format!(">lone record\n{}\n", pseudo_dna(1 << 20, 2)),
+        ),
+    ];
+    for (name, fasta) in cases {
+        assert!(fasta.len() >= 1 << 20, "{name} is too small to shard");
+        let path = dir.path().join(name);
+        std::fs::write(&path, &fasta).unwrap();
+        for kmer_length in [31, 35] {
+            let options = QueryOptions {
+                kmer_length,
+                smer_length: 0,
+                ..Default::default()
+            };
+            let index = cli_build_query(&path, &[], &options);
+            let session_index = session(std::slice::from_ref(&path), &[], &options)
+                .index()
+                .unwrap();
+            assert_eq!(index, session_index);
+            let lone = index.windows(11).any(|w| w == b"lone record");
+            assert_eq!(lone, name == "lone.fa");
+
+            let load = |bytes: &[u8]| {
+                QuerySession::new(options.clone())
+                    .unwrap()
+                    .load_index(bytes)
+            };
+            assert!(load(&index[..index.len() - 1]).is_err());
+            // Swap the last two entries
+            let width = (kmer_length as usize).div_ceil(4);
+            let mut swapped = index.clone();
+            let (head, last) = swapped.split_at_mut(index.len() - width);
+            head[index.len() - 2 * width..].swap_with_slice(last);
+            assert!(load(&swapped).is_err());
+            load(&index).unwrap();
+        }
+    }
 }
 
 #[test]

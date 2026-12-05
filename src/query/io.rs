@@ -1,12 +1,14 @@
 //! Native query commands over paths, multithreaded
 use super::*;
 use crate::io::{
-    Progress, StdinTargets, TargetSource, index_writer, output_writer, process_input,
+    Progress, StdinTargets, TargetGroup, TargetSource, index_writer, output_writer, process_input,
     resolve_targets, validate_index_output,
 };
 use crate::kmers::{decode_u64, decode_u128};
+use crate::shards::build::{DedupVec, Staging};
 use crate::{complexity_info_line, format_bp_per_sec};
-use std::fs::{self, File};
+use rayon::prelude::*;
+use std::fs::File;
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -61,6 +63,97 @@ fn process_targets_file(
     Ok(Arc::into_inner(targets).unwrap().into_inner())
 }
 
+#[derive(Clone)]
+enum TargetStaging {
+    U64(Staging<u64, DedupVec<u64>>),
+    U128(Staging<u128, DedupVec<u128>>),
+}
+
+impl TargetStaging {
+    fn into_kmers(self) -> TargetKmers {
+        match self {
+            Self::U64(staging) => TargetKmers::U64(TargetValues::from_shards(
+                staging
+                    .into_shards()
+                    .into_par_iter()
+                    .map(DedupVec::finish)
+                    .collect(),
+            )),
+            Self::U128(staging) => TargetKmers::U128(TargetValues::from_shards(
+                staging
+                    .into_shards()
+                    .into_par_iter()
+                    .map(DedupVec::finish)
+                    .collect(),
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct GroupStats {
+    records: usize,
+    length: usize,
+    first_name: String,
+}
+
+#[derive(Clone)]
+struct TargetGroupProcessor {
+    kmers: Kmers,
+    fmh: FracMinHash,
+    kdust: Kdust,
+    staging: TargetStaging,
+    stats: GroupStats,
+    group_stats: Arc<Mutex<GroupStats>>,
+}
+
+impl SeqProcessor for TargetGroupProcessor {
+    fn process(&mut self, id: &[u8], seqs: &[&[u8]]) -> paraseq::Result<()> {
+        if self.stats.records == 0 {
+            self.stats.first_name = String::from_utf8_lossy(id).into_owned();
+        }
+        self.stats.records += 1;
+        self.stats.length += seqs.iter().map(|seq| seq.len()).sum::<usize>();
+
+        let kmers = self.kmers.pool(seqs);
+        self.fmh.retain(kmers, None);
+        self.kdust.retain(kmers, None);
+        match (&*kmers, &mut self.staging) {
+            (KmerVec::U64(values), TargetStaging::U64(staging)) => {
+                for &value in values {
+                    staging.push(value, value);
+                }
+            }
+            (KmerVec::U128(values), TargetStaging::U128(staging)) => {
+                for &value in values {
+                    staging.push(value, value);
+                }
+            }
+            _ => unreachable!("k-mer width does not match shards"),
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> paraseq::Result<()> {
+        match &mut self.staging {
+            TargetStaging::U64(staging) => staging.finish(),
+            TargetStaging::U128(staging) => staging.finish(),
+        }
+        if self.stats.records > 0 {
+            let mut group = self.group_stats.lock();
+            if group.records == 0 {
+                group.first_name = std::mem::take(&mut self.stats.first_name);
+            }
+            group.records += self.stats.records;
+            group.length += self.stats.length;
+        }
+        Ok(())
+    }
+}
+
+/// Smallest file worth sharding
+const MIN_SHARDED_BYTES: u64 = 1 << 20;
+
 /// Process resolved targets into `TargetInfo`s
 ///
 /// A directory always yields one target per child, named after that child. A single sequence
@@ -75,34 +168,85 @@ fn process_target_groups(
     kdust: Kdust,
     quiet: bool,
     collect_positions: bool,
+    threads: usize,
 ) -> Result<Vec<TargetInfo>> {
     let groups = source.groups();
     let per_record = matches!(source, TargetSource::File(_));
 
     let mut results: Vec<TargetInfo> = Vec::with_capacity(groups.len());
     for group in groups {
-        let mut all_targets: Vec<TargetInfo> = Vec::new();
-        for file_path in &group.files {
-            let targets = process_targets_file(
-                file_path,
-                kmer_length,
-                smer_length,
-                fmh,
-                kdust,
-                quiet,
-                collect_positions,
-            )?;
-            all_targets.extend(targets);
-        }
-        results.extend(group_targets(
-            all_targets,
-            &group.name,
-            per_record,
-            individual,
-        )?);
+        // Unknown sizes, such as stdin, count as large
+        let large = group.files.iter().any(|file| {
+            std::fs::metadata(file).map_or(true, |meta| meta.len() >= MIN_SHARDED_BYTES)
+        });
+        let targets = if large && !collect_positions && !(per_record && individual) {
+            process_sharded_group(group, kmer_length, smer_length, fmh, kdust, quiet, threads)?
+        } else {
+            let mut targets = Vec::new();
+            for file_path in &group.files {
+                targets.extend(process_targets_file(
+                    file_path,
+                    kmer_length,
+                    smer_length,
+                    fmh,
+                    kdust,
+                    quiet,
+                    collect_positions,
+                )?);
+            }
+            targets
+        };
+        results.extend(group_targets(targets, &group.name, per_record, individual)?);
     }
 
     Ok(results)
+}
+
+/// Pool a group's records into one target in parallel. A lone record keeps its name
+fn process_sharded_group(
+    group: &TargetGroup,
+    kmer_length: u8,
+    smer_length: u8,
+    fmh: FracMinHash,
+    kdust: Kdust,
+    quiet: bool,
+    threads: usize,
+) -> Result<Vec<TargetInfo>> {
+    let staging = if kmer_length <= 32 {
+        TargetStaging::U64(Staging::new())
+    } else {
+        TargetStaging::U128(Staging::new())
+    };
+    let group_stats = Arc::new(Mutex::new(GroupStats::default()));
+    for file in &group.files {
+        process_input(
+            &Input::File(file.clone()),
+            TargetGroupProcessor {
+                kmers: Kmers::new(kmer_length, smer_length),
+                fmh,
+                kdust,
+                staging: staging.clone(),
+                stats: GroupStats::default(),
+                group_stats: Arc::clone(&group_stats),
+            },
+            Progress::new("Collecting target k-mers", quiet, None)?,
+            threads,
+        )?;
+    }
+    let stats = Arc::into_inner(group_stats).unwrap().into_inner();
+    if stats.records == 0 {
+        return Ok(Vec::new());
+    }
+    Ok(vec![TargetInfo {
+        name: if stats.records == 1 {
+            stats.first_name
+        } else {
+            group.name.clone()
+        },
+        length: stats.length,
+        kmers: staging.into_kmers(),
+        positioned_kmers: PositionedKmers::Empty,
+    }])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -350,9 +494,10 @@ fn save_query_index(
 }
 
 fn load_query_index(path: &Path) -> Result<QueryIndex> {
-    let bytes = fs::read(path)
+    let file = File::open(path)
         .with_context(|| format!("Failed to open query index: {}", path.display()))?;
-    read_query_index(&bytes)
+    let len = file.metadata()?.len();
+    read_query_index(BufReader::new(file), len)
 }
 
 /// Build and serialize a query index (with optional background masking)
@@ -391,6 +536,7 @@ pub fn run_build_query(config: &BuildQueryConfig) -> Result<()> {
         kdust,
         config.quiet,
         collect_positions,
+        config.threads,
     )?;
 
     let mut flags = 0u8;
@@ -399,7 +545,7 @@ pub fn run_build_query(config: &BuildQueryConfig) -> Result<()> {
     }
 
     if !config.background_paths.is_empty() {
-        let union = build_union(&targets, config.kmer_length);
+        let union = build_union(&targets, config.kmer_length, None);
         let removed = mask_background(
             &mut targets,
             &union,
@@ -520,12 +666,13 @@ pub fn run_query(config: &ContainmentConfig) -> Result<()> {
             Kdust::from_threshold(effective_complexity, config.kmer_length),
             config.quiet,
             need_positions,
+            config.threads,
         )?
     };
 
     // Runtime masking
     if !config.background_paths.is_empty() {
-        let union = build_union(&targets, config.kmer_length);
+        let union = build_union(&targets, config.kmer_length, None);
         let removed = mask_background(
             &mut targets,
             &union,
@@ -572,7 +719,13 @@ pub fn run_query(config: &ContainmentConfig) -> Result<()> {
     if !config.quiet {
         eprint!("Building k-mer set…\r");
     }
-    let targets_kmers = Arc::new(build_union(&targets, config.kmer_length));
+    let retained = unique_across_all
+        - if config.discriminatory {
+            shared_kmers
+        } else {
+            0
+        };
+    let targets_kmers = Arc::new(build_union(&targets, config.kmer_length, Some(retained)));
 
     // Dump k-mers (position + k-mer sequence) if requested
     if let Some(ref path) = config.dump_kmers_path {

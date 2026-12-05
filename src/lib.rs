@@ -7,6 +7,7 @@ pub mod kmers;
 #[cfg(feature = "cli")]
 pub mod length;
 pub mod query;
+mod shards;
 pub mod stats;
 
 use anyhow::Result;
@@ -59,6 +60,26 @@ pub type RapidHashSet<T> = HashSet<T, FixedRapidHasher>;
 
 /// Magic identifying any on-disk skope index
 pub const INDEX_MAGIC: &[u8; 4] = b"SKPE";
+
+/// Decode fixed-width entries through a bounded buffer
+fn read_index_entries(
+    mut reader: impl std::io::Read,
+    mut count: usize,
+    width: usize,
+    mut decode: impl FnMut(&[u8]),
+) -> std::io::Result<()> {
+    let mut buffer = [0; 64 * 1024];
+    while count > 0 {
+        let batch = count.min(buffer.len() / width);
+        let bytes = &mut buffer[..batch * width];
+        reader.read_exact(bytes)?;
+        for entry in bytes.chunks_exact(width) {
+            decode(entry);
+        }
+        count -= batch;
+    }
+    Ok(())
+}
 
 /// Index kind, stored on disk as the single byte after the magic. Encode with `kind as u8`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,7 +179,14 @@ pub(crate) trait SeqProcessor: Clone + Send {
     fn process(&mut self, id: &[u8], seqs: &[&[u8]]) -> paraseq::Result<()>;
 
     /// Merge thread-local state, once per batch
-    fn flush(&mut self) -> paraseq::Result<()>;
+    fn flush(&mut self) -> paraseq::Result<()> {
+        Ok(())
+    }
+
+    /// Merge thread-local state, once per worker
+    fn finish(&mut self) -> paraseq::Result<()> {
+        Ok(())
+    }
 }
 
 /// Unwrap a processor's own error from paraseq's
@@ -266,6 +294,7 @@ pub(crate) fn process_stream<'a, P: SeqProcessor>(
             }
         }
     }
+    processor.finish().map_err(processor_error)?;
     Ok(stats)
 }
 

@@ -734,28 +734,157 @@ fn test_classify_build_mixed_layout() {
     assert!(content.contains("class_b"), "classify output: {}", content);
 }
 
+/// `MAX_GROUPS` groups fit, using the top bit, and one more errors
 #[test]
-fn test_classify_too_many_groups_errors() {
+fn test_classify_group_limit() {
+    use skope::classify::{ClassificationIndex, MAX_GROUPS, load_classification_index};
     let dir = TempDir::new().unwrap();
-    let root = dir.path();
-    for i in 0..129 {
-        write_fasta(&root.join(format!("g{:03}.fa", i)), "x", SEQ_A);
-    }
-
-    let idx_out = NamedTempFile::new().unwrap();
-    let config = BuildClassifyConfig {
-        individual: false,
-        targets_path: root.to_path_buf(),
-        kmer_length: 15,
-        smer_length: 7,
-        complexity: 0.0,
-        threads: 1,
-        output_path: Some(idx_out.path().to_path_buf()),
-        quiet: true,
+    let out = dir.path().join("out.sk");
+    let seqs: Vec<String> = (0..=MAX_GROUPS as u64)
+        .map(|i| pseudo_dna_string(100, 2 * i))
+        .collect();
+    let build = |targets: &std::path::Path, individual: bool| {
+        skope::run_build_classify(&BuildClassifyConfig {
+            individual,
+            targets_path: targets.to_path_buf(),
+            kmer_length: 15,
+            smer_length: 7,
+            complexity: 0.0,
+            threads: 1,
+            output_path: Some(out.clone()),
+            quiet: true,
+        })
     };
-    let err = skope::run_build_classify(&config).unwrap_err();
-    let msg = format!("{:#}", err);
-    assert!(msg.contains("Too many groups"), "got: {}", msg);
+    for count in [MAX_GROUPS, MAX_GROUPS + 1] {
+        let (groups, fasta) = (
+            dir.path().join(format!("g{count}")),
+            dir.path().join("r.fa"),
+        );
+        std::fs::create_dir(&groups).unwrap();
+        let ids: Vec<String> = (0..count).map(|i| format!("g{i:03}")).collect();
+        let records: Vec<(&str, &str)> = ids.iter().zip(&seqs).map(|(i, s)| (&**i, &**s)).collect();
+        for &(id, seq) in &records {
+            write_fasta(&groups.join(format!("{id}.fa")), id, seq);
+        }
+        write_records(&fasta, &records);
+        for (targets, individual) in [(&groups, false), (&fasta, true)] {
+            let result = build(targets, individual);
+            if count > MAX_GROUPS {
+                assert!(format!("{:#}", result.unwrap_err()).contains("Too many"));
+                continue;
+            }
+            result.unwrap();
+            let (ClassificationIndex::U64(map), names, ..) =
+                load_classification_index(&out).unwrap()
+            else {
+                panic!("expected narrow index");
+            };
+            assert_eq!(names, ids);
+            assert!(map.iter().any(|(_, &mask)| mask == 1 << (MAX_GROUPS - 1)));
+        }
+    }
+}
+
+#[test]
+fn test_sharded_classification_preserves_group_bits() {
+    use skope::classify::{ClassificationIndex, load_classification_index};
+
+    let dir = TempDir::new().unwrap();
+    let groups = dir.path().join("groups");
+    std::fs::create_dir(&groups).unwrap();
+    // Several batches per group, so workers interleave
+    let seqs: Vec<String> = (0..3000).map(|i| pseudo_dna_string(1000, 2 * i)).collect();
+    let records = |range: std::ops::Range<usize>| -> Vec<(String, &str)> {
+        range.map(|i| (format!("r{i}"), seqs[i].as_str())).collect()
+    };
+    for (name, range) in [("a", 0..2000), ("b", 1000..3000)] {
+        let records = records(range);
+        let records: Vec<(&str, &str)> = records.iter().map(|(id, s)| (id.as_str(), *s)).collect();
+        write_records(&groups.join(format!("{name}.fa")), &records);
+    }
+    let build = |threads: usize| {
+        let path = dir.path().join(format!("groups{threads}.sk"));
+        skope::run_build_classify(&BuildClassifyConfig {
+            individual: false,
+            targets_path: groups.clone(),
+            kmer_length: 35,
+            smer_length: 0,
+            complexity: 0.0,
+            threads,
+            output_path: Some(path.clone()),
+            quiet: true,
+        })
+        .unwrap();
+        path
+    };
+    let path = build(4);
+    // Bytes are independent of thread count
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        std::fs::read(build(1)).unwrap()
+    );
+
+    let (ClassificationIndex::U128(map), names, ..) = load_classification_index(&path).unwrap()
+    else {
+        panic!("expected wide index");
+    };
+    assert_eq!(names, ["a", "b"]);
+    let mut bits: Vec<_> = map.iter().map(|(_, &bits)| bits).collect();
+    bits.sort_unstable();
+    bits.dedup();
+    assert_eq!(bits, [0b01, 0b10, 0b11]);
+
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.pop();
+    std::fs::write(&path, bytes).unwrap();
+    assert!(
+        load_classification_index(&path)
+            .err()
+            .expect("truncated index")
+            .to_string()
+            .contains("truncated")
+    );
+}
+
+/// A target CBQ large enough to shard matches its fastx
+#[test]
+fn test_sharded_cbq_target_matches_fastx() {
+    let dir = TempDir::new().unwrap();
+    let seqs: Vec<String> = (0..8000).map(|i| pseudo_dna_string(1000, 2 * i)).collect();
+    let records: Vec<(String, &str)> = seqs
+        .iter()
+        .enumerate()
+        .map(|(i, seq)| (format!("t{i}"), seq.as_str()))
+        .collect();
+    let records: Vec<(&str, &str)> = records.iter().map(|(id, s)| (id.as_str(), *s)).collect();
+    let (fasta, cbq) = (dir.path().join("t.fa"), dir.path().join("t.cbq"));
+    write_records(&fasta, &records);
+    write_cbq(&cbq, &records, false);
+    let cbq_len = std::fs::metadata(&cbq).unwrap().len();
+    assert!(cbq_len >= 1 << 20, "{cbq_len}");
+    let index = |targets: &std::path::Path| {
+        let out = dir.path().join("t.sk");
+        let status = std::process::Command::new(env!("CARGO_BIN_EXE_skope"))
+            .args([
+                "index",
+                "build-query",
+                "-q",
+                "-t",
+                "4",
+                "-k",
+                "21",
+                "-s",
+                "9",
+            ])
+            .arg(targets)
+            .arg("-o")
+            .arg(&out)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::read(out).unwrap()
+    };
+    assert_eq!(index(&fasta), index(&cbq));
 }
 
 #[test]
