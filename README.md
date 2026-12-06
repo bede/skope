@@ -2,11 +2,9 @@
 
 # Skope
 
-Accelerated abundance-aware containment estimation. Uses syncmers by default for dense and even target *k*-mer sampling, with sparser sampling possible using optional FracMinHash (`--fraction`). Unlike existing tools Sylph, Sourmash and Mash Screen, Skope meaningfully parallelises individual FASTA/Q and BINSEQ CBQ file processing, sustaining up to 10 Gbp/s single file throughput. Skope is optimised for screening large sequence collections for smaller target sequences such as genes or microbial genomes, storing only target *k*-mers in memory. Skope supports specifying arbitrary abundance thresholds at which to calculate containment, providing a fast alternative to mapping-based coverage-at-depth calculation. Skope's `--discriminatory` mode enables containment calculation using only *k*-mers exclusive to each target, facilitating e.g. strain identification. The `--background` argument similarly removes from consideration any *k*-mers shared between targets and specified background sequences, making it possible to precompute a target *k*-mer index excluding nonspecific background *k*-mers. Skope's set data structure is collision-free by design, and syncmer selection may be bypassed entirely using `--all-kmers` in order to e.g. hunt for specific *k*-mers of interest in large sequence collections .
+Ultrafast online abundance-aware containment estimation. Skope is designed for screening large sequence collections for target genomes rapidly using little memory. Skope uses syncmers for more even target *k*-mer sampling than FracMinHash, yet can discard syncmers with FracMinHash (`--fraction`) to save memory. In contrast with Sylph and Sourmash, Skope's memory usage is dictated by the sketch of the targets rather than that of the sequence collection being searched. With multithreading, Skope can estimate containment an order of magnitude faster than other tools, sustaining up to 10 gigabases per second of throughput using a 16-core AMD 9950X3D system. Skope supports specifying arbitrary abundance thresholds at which to calculate containment, providing a fast alternative to mapping-based coverage-at-depth calculation. `--discriminatory` mode enables containment calculation using only *k*-mers exclusive to each target, facilitating e.g. strain identification. The `--background` argument similarly removes from consideration any *k*-mers shared between targets and specified background sequences, making it possible to precompute a tiny target *k*-mer index excluding nonspecific *k*-mers from across the tree of life. Skope's data structures are collision-free by design. Syncmer selection may be bypassed entirely using `--all-kmers` in order to e.g. hunt for arbitrary *k*-mers of interest in large sequence collections. Like [Deacon](https://github.com/bede/deacon), Skope supports FASTA/FASTQ[.gz|.xz|.zst] and Binseq CBQ/CBA formats, the latter providing better compression ratio than FASTX with up to 10x greater throughput in `skope query`.
 
-Skope is being used in applications such as [metagenomic control validation](https://www.medrxiv.org/content/10.64898/2026.05.18.26353500v1), [wastewater surveillance](https://github.com/nrminor/silly-fast-bfx), and bacterial strain identification. For the time being, please use the following citation for Skope:
-
->  Stepniak et al. (2026). Library preparation strategy critically impacts RNA virus sensitivity in clinical metagenomics. *medRxiv*. https://doi.org/10.64898/2026.05.18.26353500
+Skope is used in applications such as [metagenomic control validation](https://www.medrxiv.org/content/10.64898/2026.05.18.26353500v1), [wastewater surveillance](https://github.com/nrminor/silly-fast-bfx), and bacterial strain identification. Skope also runs in the browser at 2/3 native speed (single threaded): [bede.im/skope](https://bede.im/skope/).
 
 ## Install
 
@@ -24,7 +22,7 @@ RUSTFLAGS="-C target-cpu=native" cargo install --git https://github.com/bede/sko
 ## Usage
 
 ```bash
-# Calculate containment of target sequences in a sequence collection
+# Calculate containment of all target sequences in a sequence collection
 skope query refs.fa sample.fastq.gz
 
 # Treat each record in a multi-record fastx as a separate target
@@ -60,6 +58,9 @@ skope query --all-kmers -i kmers31.fa sample.fastq.gz
 
 # The build commands take targets on stdin too (they have no samples competing for it)
 zstdcat refs.fa.zst | skope index build-query - -o refs.sk
+
+# Reduce sampling density from default of 1/23 (~4%) to 1/230 (~0.4%)
+skope query -i --fraction 0.1 refs.fa sample.fastq.gz
 ```
 
 Run the plotting scripts with [uv](https://docs.astral.sh/uv/) to automatically handle dependencies.
@@ -122,7 +123,7 @@ skope query --confidence refs.fa sample.fq
 
 - `containmentX_ci`: a 95% Wilson score confidence interval for each containment estimate reflecting uncertainty in the proportion `hits/target_kmers` at each abundance threshold. This is written as `{lower}-{upper}`. Intervals are narrower for long target sequences and wider for short targets and/or low containment.
 
-- `patchiness`: a Wald–Wolfowitz runs test for clustering of `containment1` hits along the target sequence. Written as `{z}|{p}`, positive `z` means that selected *k*-mer distribution is more more patchy than expected for the same hit count, and `p` is the one-sided normal-approximation p-value. Displayed only for `z > 0` and `p <= 0.05` (otherwise `-`), which can also mean the test was skipped for too few eligible k-mers, hits, or misses.
+- `patchiness`: a Wald–Wolfowitz runs test for clustering of `containment1` hits along the target sequence. Written as `{z}|{p}`, positive `z` means that selected *k*-mer distribution is more patchy than expected for the same hit count, and `p` is the one-sided normal-approximation p-value. Displayed only for `z > 0` and `p <= 0.05` (otherwise `-`), which can also mean the test was skipped for too few eligible k-mers, hits, or misses.
 
 - `ani_est`: a containment ANI estimate based on `containment1`. Skope transforms containment with `containment^(1/k)`, and when the low-coverage depth histogram is sufficient it first applies the Sylph-like Poisson sampling adjustment `containment1 / Pr(Pois(λ) >= 1)`. If the adjustment cannot be estimated, the unadjusted containment ANI is reported instead.
 
@@ -138,20 +139,20 @@ skope query --confidence refs.fa sample.fq
 
   - Fewer than 3 k-mers at either the modal nonzero depth or the depth above it
 
-## Paired sequences
+## Paired sequence input
 
 Specify a paired sample as two comma-separated file paths (`r1.fastq.gz,r2.fastq.gz`), or use `--interleaved` for interleaved paired sequences.
 
 ## CBQ input
 
-Skope reads [BINSEQ](https://www.biorxiv.org/content/10.1101/2025.04.08.647863v2) CBQ files (.cbq, or .cba without quality scores) wherever it reads fastx files: as targets, backgrounds and samples. Paired CBQ files keep their pairing, so need no extra arguments.
-
-Memory use grows with thread count and CBQ block size, and blocks of 1 MiB or less work best. Quality scores are decompressed but never used, so quality-free .cba files are faster to read.
+Skope reads [BINSEQ](https://www.biorxiv.org/content/10.1101/2025.04.08.647863v2) CBQ files (.cbq, or .cba without quality scores) wherever it reads fastx files, meaning targets, backgrounds and samples. Paired CBQ files require no extra arguments. Memory use scales with thread count and CBQ block size. Quality scores are decompressed but never used, making quality-free (`.cba`) files generally faster to process.
 
 ## Dumping target k-mers
 
-Passing `--dump-kmers <path>` to `skope query` writes the selected _canonical_ target k-mers to a TSV file with columns `target`, `position`, and `kmer`. The dump reflects whatever selection is in effect, so `--discriminatory` is respected. N.B. One row is emitted per k-mer occurrence, so the row count can exceed `target_kmers` (which counts distinct k-mers) when a *k*-mer recurs within a target.
+Passing `--dump-kmers <path>` to `skope query` writes the selected _canonical_ target k-mers to a TSV file with columns `target`, `position`, and `kmer`. The dump reflects whatever selection is in effect, so `--discriminatory` is respected. N.B. One row is emitted per *k*-mer occurrence, so the row count can exceed `target_kmers` (which counts distinct k-mers) when a *k*-mer recurs within a target.
 
-## Browser
+## Citation
 
-`skope-wasm` runs `skope query` in the browser as WebAssembly. Try it at [bede.im/skope](https://bede.im/skope/).
+For now, please use the following citation for Skope:
+
+>  Stepniak et al. (2026). Library preparation strategy critically impacts RNA virus sensitivity in clinical metagenomics. *medRxiv*. https://doi.org/10.64898/2026.05.18.26353500
