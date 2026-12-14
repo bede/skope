@@ -5,10 +5,12 @@ use crate::classify::{
 use crate::io::{
     Progress, StdinTargets, TargetSource, output_writer, process_input, resolve_targets,
 };
-use crate::{IndexKind, Input, SeqProcessor, check_index_complexity, format_bp, format_bp_per_sec};
+use crate::{
+    IndexKind, Input, RapidHashMap, SeqProcessor, check_index_complexity, format_bp,
+    format_bp_per_sec,
+};
 use anyhow::Result;
 use parking_lot::Mutex;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -59,7 +61,7 @@ impl LengthHistogramConfig {
 /// Per-bucket local state (cleared on each batch flush)
 #[derive(Clone, Default)]
 struct BucketState {
-    histogram: HashMap<usize, usize>,
+    histogram: RapidHashMap<usize, usize>,
     seqs: u64,
     bases: u64,
 }

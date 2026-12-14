@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Faster `query` on large target sets. Skope reuses sample counts, computes per-target statistics in parallel on native builds and skips ANI estimation unless you specify `--confidence`.
+- `query` uses RapidHash to count shared *k*-mers and calculate patchiness. `lenhist` uses it to count sequence lengths.
 - `--dump-syncmers` is now `--dump-kmers`.
 - Faster `--limit` checks once per batch. Limits are approximate.
 - Commands that write indexes detect uncaptured stdout and refuse to write rather than clobber the current shell.

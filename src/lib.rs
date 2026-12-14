@@ -14,7 +14,7 @@ pub mod stats;
 use anyhow::Result;
 use decompress::Decompressed;
 use paraseq::Record;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 
@@ -53,7 +53,9 @@ impl BuildHasher for FixedRapidHasher {
     }
 }
 
-/// RapidHashSet using rapidhash with fixed seed for fast init
+pub(crate) type RapidHashMap<K, V> = HashMap<K, V, FixedRapidHasher>;
+
+/// Hash set using rapidhash with a fixed seed
 pub type RapidHashSet<T> = HashSet<T, FixedRapidHasher>;
 
 // ── On-disk index header ────────────────────────────────────────────────────

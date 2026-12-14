@@ -3,8 +3,8 @@ use crate::shards::shard;
 use crate::stats::{WILSON_Z_95, normal_survival, wilson_interval};
 use crate::{
     DEFAULT_KMER_LENGTH, DEFAULT_SMER_LENGTH, FixedRapidHasher, INDEX_MAGIC, IndexKind, Input,
-    ProcessingStats, RapidHashSet, SeqProcessor, check_index_complexity, format_bp, process_stream,
-    read_index_entries, validate_complexity, validate_fraction, validate_k_s,
+    ProcessingStats, RapidHashMap, RapidHashSet, SeqProcessor, check_index_complexity, format_bp,
+    process_stream, read_index_entries, validate_complexity, validate_fraction, validate_k_s,
 };
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
@@ -24,7 +24,7 @@ pub use io::{
 /// Alias for abund counts
 type CountDepth = u16;
 
-type CountMap<T> = HashMap<T, CountDepth, FixedRapidHasher>;
+type CountMap<T> = RapidHashMap<T, CountDepth>;
 
 /// Sort order for results
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -673,16 +673,12 @@ fn calculate_patchiness_from_labels(labels: &[bool]) -> Option<PatchinessResult>
     })
 }
 
-fn calculate_patchiness_u64(
-    positioned_kmers: &[(u64, usize)],
-    abundances: &CountMap<u64>,
-    threshold: usize,
+fn patchiness_for_kmers<K: Copy + Eq + Hash>(
+    positioned_kmers: &[(K, usize)],
+    abundances: &CountMap<K>,
+    threshold: CountDepth,
 ) -> Option<PatchinessResult> {
-    if threshold == 0 {
-        return None;
-    }
-
-    let mut occurrence_counts: HashMap<u64, usize> = HashMap::new();
+    let mut occurrence_counts = RapidHashMap::<K, usize>::default();
     for &(kmer, _) in positioned_kmers {
         *occurrence_counts.entry(kmer).or_insert(0) += 1;
     }
@@ -690,30 +686,7 @@ fn calculate_patchiness_u64(
     let labels: Vec<bool> = positioned_kmers
         .iter()
         .filter(|(kmer, _)| occurrence_counts.get(kmer).is_some_and(|&count| count == 1))
-        .map(|(kmer, _)| abundances.get(kmer).copied().unwrap_or(0) >= threshold as CountDepth)
-        .collect();
-
-    calculate_patchiness_from_labels(&labels)
-}
-
-fn calculate_patchiness_u128(
-    positioned_kmers: &[(u128, usize)],
-    abundances: &CountMap<u128>,
-    threshold: usize,
-) -> Option<PatchinessResult> {
-    if threshold == 0 {
-        return None;
-    }
-
-    let mut occurrence_counts: HashMap<u128, usize> = HashMap::new();
-    for &(kmer, _) in positioned_kmers {
-        *occurrence_counts.entry(kmer).or_insert(0) += 1;
-    }
-
-    let labels: Vec<bool> = positioned_kmers
-        .iter()
-        .filter(|(kmer, _)| occurrence_counts.get(kmer).is_some_and(|&count| count == 1))
-        .map(|(kmer, _)| abundances.get(kmer).copied().unwrap_or(0) >= threshold as CountDepth)
+        .map(|(kmer, _)| abundances.get(kmer).copied().unwrap_or(0) >= threshold)
         .collect();
 
     calculate_patchiness_from_labels(&labels)
@@ -722,14 +695,17 @@ fn calculate_patchiness_u128(
 fn calculate_patchiness(
     positioned_kmers: &PositionedKmers,
     abundance_map: &AbundanceMap,
-    threshold: usize,
+    threshold: CountDepth,
 ) -> Option<PatchinessResult> {
+    if threshold == 0 {
+        return None;
+    }
     match (positioned_kmers, abundance_map) {
         (PositionedKmers::U64(positioned), AbundanceMap::U64(map)) => {
-            calculate_patchiness_u64(positioned, map, threshold)
+            patchiness_for_kmers(positioned, map, threshold)
         }
         (PositionedKmers::U128(positioned), AbundanceMap::U128(map)) => {
-            calculate_patchiness_u128(positioned, map, threshold)
+            patchiness_for_kmers(positioned, map, threshold)
         }
         (PositionedKmers::Empty, _) => None,
         _ => panic!("Mismatch between PositionedKmers and AbundanceMap types"),
@@ -907,8 +883,8 @@ fn share_kmers(
     if targets.len() <= 1 {
         return (0, targets.first().map(|t| t.kmers.len()).unwrap_or(0));
     }
-    let mut kmer_target_counts: HashMap<u64, usize> = HashMap::new();
-    let mut kmer_target_counts_u128: HashMap<u128, usize> = HashMap::new();
+    let mut kmer_target_counts = RapidHashMap::<u64, usize>::default();
+    let mut kmer_target_counts_u128 = RapidHashMap::<u128, usize>::default();
 
     for target in targets.iter() {
         match &target.kmers {
@@ -1745,6 +1721,17 @@ mod tests {
         assert_eq!(result.median_nz_abundance, 65_534.5);
         assert_eq!(result.hits_at_threshold[&65_535], 1);
         assert_eq!(result.ani_est, None);
+    }
+
+    #[test]
+    fn patchiness_excludes_all_positions_of_repeated_kmers() {
+        let key = |i: usize| (i as u128) << 64;
+        let counts: CountMap<_> = (0..25).map(|i| (key(i), 1)).collect();
+        let mut positions: Vec<_> = (0..50).map(|i| (key(i), i)).collect();
+        let expected = patchiness_for_kmers(&positions, &counts, 1).unwrap();
+        positions.extend([(key(50), 50), (key(50), 51)]);
+        let actual = patchiness_for_kmers(&positions, &counts, 1).unwrap();
+        assert_eq!(actual.z, expected.z);
     }
 
     #[test]

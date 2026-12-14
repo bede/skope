@@ -6,14 +6,13 @@ use crate::kmers::{Kdust, KmerVec, Kmers};
 use crate::shards::build::{Merge, Staging};
 use crate::shards::{SHARDS, shard};
 use crate::{
-    FixedRapidHasher, IndexKind, Input, ProcessingStats, RapidHashSet, SeqProcessor,
+    FixedRapidHasher, IndexKind, Input, ProcessingStats, RapidHashMap, RapidHashSet, SeqProcessor,
     check_index_complexity, complexity_info_line, format_bp, format_bp_per_sec, read_index_entries,
     validate_k_s,
 };
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use rayon::prelude::*;
-use std::collections::HashMap;
 use std::fs::File;
 use std::hash::Hash;
 use std::io::{BufReader, Seek, SeekFrom, Write};
@@ -32,7 +31,7 @@ pub const MAX_GROUPS: usize = GroupMask::BITS as usize;
 // magic, kind, version, k, s, num_groups, complexity (kdust)
 type ClassificationIndexHeader = ([u8; 4], u8, u8, u8, u8, u8, f32);
 
-type GroupShard<K> = HashMap<K, GroupMask, FixedRapidHasher>;
+type GroupShard<K> = RapidHashMap<K, GroupMask>;
 
 impl<K: Eq + Hash> Merge<(K, GroupMask)> for GroupShard<K> {
     fn merge(&mut self, entries: &mut Vec<(K, GroupMask)>) {
@@ -48,17 +47,17 @@ pub struct GroupMap<K>(Vec<GroupShard<K>>);
 
 impl<K> Default for GroupMap<K> {
     fn default() -> Self {
-        Self((0..SHARDS).map(|_| HashMap::default()).collect())
+        Self((0..SHARDS).map(|_| GroupShard::default()).collect())
     }
 }
 
 impl<K> GroupMap<K> {
     pub fn len(&self) -> usize {
-        self.0.iter().map(HashMap::len).sum()
+        self.0.iter().map(GroupShard::len).sum()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.iter().all(HashMap::is_empty)
+        self.0.iter().all(GroupShard::is_empty)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&K, &GroupMask)> {
@@ -1422,7 +1421,7 @@ mod tests {
 
     fn index_of(groups: &[&[u8]], smer_length: u8) -> Arc<ClassificationIndex> {
         let mut extractor = Kmers::new(K, smer_length);
-        let mut map = HashMap::with_hasher(FixedRapidHasher);
+        let mut map = GroupShard::default();
         for (group_idx, seq) in groups.iter().enumerate() {
             let KmerVec::U64(kmers) = extractor.fill(seq) else {
                 unreachable!()
