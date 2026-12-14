@@ -1,10 +1,10 @@
 use crate::kmers::{FracMinHash, Kdust, KmerVec, Kmers};
-use crate::shards::shard;
+use crate::shards::{SHARDS, shard};
 use crate::stats::{WILSON_Z_95, normal_survival, wilson_interval};
 use crate::{
-    DEFAULT_KMER_LENGTH, DEFAULT_SMER_LENGTH, FixedRapidHasher, INDEX_MAGIC, IndexKind, Input,
-    ProcessingStats, RapidHashMap, RapidHashSet, SeqProcessor, check_index_complexity, format_bp,
-    process_stream, read_index_entries, validate_complexity, validate_fraction, validate_k_s,
+    DEFAULT_KMER_LENGTH, DEFAULT_SMER_LENGTH, INDEX_MAGIC, IndexKind, Input, ProcessingStats,
+    RapidHashMap, RapidHashSet, SeqProcessor, check_index_complexity, format_bp, process_stream,
+    read_index_entries, validate_complexity, validate_fraction, validate_k_s,
 };
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
@@ -49,35 +49,56 @@ impl std::str::FromStr for SortOrder {
     }
 }
 
-/// Zero-cost (hopefully?) abstraction over u64 and u128 k-mer sets
+/// One table per on-disk shard
+#[derive(Debug, Clone)]
+struct Sharded<S>(Vec<S>);
+
+impl<S: Default> Default for Sharded<S> {
+    fn default() -> Self {
+        Self((0..SHARDS).map(|_| S::default()).collect())
+    }
+}
+
+impl<K: Copy + Eq + Hash + Into<u128>> Sharded<RapidHashSet<K>> {
+    #[inline]
+    fn contains(&self, key: &K) -> bool {
+        self.0[shard(*key)].contains(key)
+    }
+
+    fn extend(&mut self, other: Self) {
+        for (set, more) in self.0.iter_mut().zip(other.0) {
+            set.extend(more);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum KmerSet {
-    U64(RapidHashSet<u64>),
-    U128(RapidHashSet<u128>),
+    U64(Sharded<RapidHashSet<u64>>),
+    U128(Sharded<RapidHashSet<u128>>),
 }
 
 impl KmerSet {
-    /// Empty set as wide as `kmer_length` needs
     fn new(kmer_length: u8) -> Self {
         if kmer_length <= 32 {
-            KmerSet::U64(RapidHashSet::default())
+            Self::U64(Sharded::default())
         } else {
-            KmerSet::U128(RapidHashSet::default())
+            Self::U128(Sharded::default())
         }
     }
 
     fn len(&self) -> usize {
         match self {
-            KmerSet::U64(set) => set.len(),
-            KmerSet::U128(set) => set.len(),
+            Self::U64(sets) => sets.0.iter().map(RapidHashSet::len).sum(),
+            Self::U128(sets) => sets.0.iter().map(RapidHashSet::len).sum(),
         }
     }
 
-    fn extend(&mut self, other: &KmerSet) {
+    fn extend(&mut self, other: Self) {
         match (self, other) {
-            (KmerSet::U64(a), KmerSet::U64(b)) => a.extend(b.iter().copied()),
-            (KmerSet::U128(a), KmerSet::U128(b)) => a.extend(b.iter().copied()),
-            _ => panic!("Cannot extend KmerSet: mismatched variants"),
+            (Self::U64(a), Self::U64(b)) => a.extend(b),
+            (Self::U128(a), Self::U128(b)) => a.extend(b),
+            _ => unreachable!("k-mer widths must match"),
         }
     }
 }
@@ -113,6 +134,12 @@ impl<T: Copy + Ord + Into<u128>> TargetValues<T> {
             values.extend_from_slice(&shard);
         }
         Self(values)
+    }
+
+    fn shard_values(&self, index: usize) -> &[T] {
+        let start = self.0.partition_point(|&k| shard(k) < index);
+        let tail = &self.0[start..];
+        &tail[..tail.partition_point(|&k| shard(k) == index)]
     }
 
     fn iter(&self) -> impl Iterator<Item = &T> {
@@ -501,9 +528,9 @@ fn merge_counts<T: Eq + Hash>(
 }
 
 /// Count occurrences, or distinct hits for pooled mates
-fn count_target_kmers<T: Copy + Ord + Hash>(
+fn count_target_kmers<T: Copy + Ord + Hash + Into<u128>>(
     kmers: &mut Vec<T>,
-    targets: &RapidHashSet<T>,
+    targets: &Sharded<RapidHashSet<T>>,
     counts: &mut CountMap<T>,
     distinct: bool,
 ) {
@@ -545,9 +572,18 @@ impl AbundanceMap {
 
     /// The counted k-mers
     fn into_kmers(self) -> KmerSet {
+        fn partition<K: Copy + Eq + Hash + Into<u128>>(
+            map: CountMap<K>,
+        ) -> Sharded<RapidHashSet<K>> {
+            let mut sets = Sharded::<RapidHashSet<K>>::default();
+            for key in map.into_keys() {
+                sets.0[shard(key)].insert(key);
+            }
+            sets
+        }
         match self {
-            Self::U64(map) => KmerSet::U64(map.into_keys().collect()),
-            Self::U128(map) => KmerSet::U128(map.into_keys().collect()),
+            Self::U64(map) => KmerSet::U64(partition(map)),
+            Self::U128(map) => KmerSet::U128(partition(map)),
         }
     }
 }
@@ -834,111 +870,94 @@ fn counted_summary(label: &str, stats: &ProcessingStats, found: usize, total: us
     )
 }
 
-/// Combined set of every target's k-mers
-fn build_union(targets: &[TargetInfo], kmer_length: u8, distinct: Option<usize>) -> KmerSet {
-    let capacity =
-        distinct.unwrap_or_else(|| targets.iter().map(|t| t.kmers.len()).max().unwrap_or(0));
-    if kmer_length <= 32 {
-        let mut set = RapidHashSet::with_capacity_and_hasher(capacity, FixedRapidHasher);
-        for t in targets {
-            if let TargetKmers::U64(s) = &t.kmers {
-                set.extend(s.iter());
-            }
+/// Each target contributes distinct keys, so repeated values span targets
+fn union_shards<const PARALLEL: bool, K: Copy + Ord + Hash + Into<u128> + Send>(
+    targets: &[TargetInfo],
+    discriminatory: bool,
+    values: impl Fn(&TargetKmers) -> &TargetValues<K> + Sync,
+) -> (Sharded<RapidHashSet<K>>, usize) {
+    let build = |index| {
+        if let [target] = targets {
+            let keys = values(&target.kmers).shard_values(index);
+            return (keys.iter().copied().collect(), 0);
         }
-        KmerSet::U64(set)
+        let mut keys = Vec::new();
+        for target in targets {
+            keys.extend_from_slice(values(&target.kmers).shard_values(index));
+        }
+        keys.sort_unstable();
+        let runs = || keys.chunk_by(|a, b| a == b);
+        let shared = runs().filter(|run| run.len() > 1).count();
+        let set = if discriminatory {
+            runs()
+                .filter(|run| run.len() == 1)
+                .map(|run| run[0])
+                .collect()
+        } else {
+            keys.dedup();
+            keys.into_iter().collect()
+        };
+        (set, shared)
+    };
+
+    #[cfg(feature = "cli")]
+    let parts: Vec<_> = if PARALLEL {
+        use rayon::prelude::*;
+        (0..SHARDS).into_par_iter().map(build).collect()
     } else {
-        let mut set = RapidHashSet::with_capacity_and_hasher(capacity, FixedRapidHasher);
-        for t in targets {
-            if let TargetKmers::U128(s) = &t.kmers {
-                set.extend(s.iter());
-            }
-        }
-        KmerSet::U128(set)
-    }
+        (0..SHARDS).map(build).collect()
+    };
+    #[cfg(not(feature = "cli"))]
+    let parts: Vec<_> = (0..SHARDS).map(build).collect();
+
+    let shared = parts.iter().map(|(_, count)| count).sum();
+    (
+        Sharded(parts.into_iter().map(|(set, _)| set).collect()),
+        shared,
+    )
 }
 
-/// Drop background k-mers from every target, re-syncing positions like the discriminatory filter
-fn mask_targets(targets: &mut [TargetInfo], background: &KmerSet) {
-    for target in targets {
-        match (&mut target.kmers, background) {
-            (TargetKmers::U64(values), KmerSet::U64(removed)) => {
-                values.retain(|value| !removed.contains(value));
-            }
-            (TargetKmers::U128(values), KmerSet::U128(removed)) => {
-                values.retain(|value| !removed.contains(value));
-            }
-            _ => unreachable!("k-mer width does not match background"),
-        }
-        target.positioned_kmers.retain_in_set(&target.kmers);
-    }
-}
-
-/// Count k-mers shared by multiple targets, keeping only unshared k-mers when `discriminatory`.
-/// Returns the shared and distinct k-mer counts
-fn share_kmers(
+/// Build the union and count shared keys together, keeping QuerySession single-threaded
+fn prepare_targets<const PARALLEL: bool>(
     targets: &mut [TargetInfo],
     kmer_length: u8,
     discriminatory: bool,
-) -> (usize, usize) {
-    if targets.len() <= 1 {
-        return (0, targets.first().map(|t| t.kmers.len()).unwrap_or(0));
-    }
-    let mut kmer_target_counts = RapidHashMap::<u64, usize>::default();
-    let mut kmer_target_counts_u128 = RapidHashMap::<u128, usize>::default();
-
-    for target in targets.iter() {
-        match &target.kmers {
-            TargetKmers::U64(set) => {
-                for &kmer in set.iter() {
-                    *kmer_target_counts.entry(kmer).or_insert(0) += 1;
-                }
-            }
-            TargetKmers::U128(set) => {
-                for &kmer in set.iter() {
-                    *kmer_target_counts_u128.entry(kmer).or_insert(0) += 1;
-                }
-            }
-        }
-    }
-
-    let shared = if kmer_length <= 32 {
-        kmer_target_counts
-            .values()
-            .filter(|&&count| count > 1)
-            .count()
+) -> (KmerSet, usize) {
+    let (union, shared) = if kmer_length <= 32 {
+        let (sets, shared) =
+            union_shards::<PARALLEL, _>(targets, discriminatory, |kmers| match kmers {
+                TargetKmers::U64(values) => values,
+                _ => unreachable!(),
+            });
+        (KmerSet::U64(sets), shared)
     } else {
-        kmer_target_counts_u128
-            .values()
-            .filter(|&&count| count > 1)
-            .count()
+        let (sets, shared) =
+            union_shards::<PARALLEL, _>(targets, discriminatory, |kmers| match kmers {
+                TargetKmers::U128(values) => values,
+                _ => unreachable!(),
+            });
+        (KmerSet::U128(sets), shared)
     };
-
-    let unique = if kmer_length <= 32 {
-        kmer_target_counts.len()
-    } else {
-        kmer_target_counts_u128.len()
-    };
-
-    // Apply discriminatory filtering if enabled
-    if discriminatory {
-        for target in targets.iter_mut() {
-            match &mut target.kmers {
-                TargetKmers::U64(set) => {
-                    set.retain(|kmer| kmer_target_counts.get(kmer).is_none_or(|&count| count == 1));
-                }
-                TargetKmers::U128(set) => {
-                    set.retain(|kmer| {
-                        kmer_target_counts_u128
-                            .get(kmer)
-                            .is_none_or(|&count| count == 1)
-                    });
-                }
-            }
-            target.positioned_kmers.retain_in_set(&target.kmers);
-        }
+    if discriminatory && shared > 0 {
+        filter_targets(targets, &union, true);
     }
+    (union, shared)
+}
 
-    (shared, unique)
+/// Keep members of a discriminatory union or exclude members of a background set
+fn filter_targets(targets: &mut [TargetInfo], set: &KmerSet, keep_members: bool) {
+    for target in targets {
+        match (&mut target.kmers, set) {
+            (TargetKmers::U64(values), KmerSet::U64(keys)) => {
+                values.retain(|key| keys.contains(key) == keep_members);
+            }
+            (TargetKmers::U128(values), KmerSet::U128(keys)) => {
+                values.retain(|key| keys.contains(key) == keep_members);
+            }
+            _ => unreachable!("k-mer widths must match"),
+        }
+        target.positioned_kmers.retain_in_set(&target.kmers);
+    }
 }
 
 /// The targets summary line
@@ -1551,13 +1570,13 @@ impl QuerySession {
         let (k, s) = (self.options.kmer_length, self.options.smer_length);
         let (union, found) = self.background.get_or_insert_with(|| {
             (
-                Arc::new(build_union(&self.targets, k, None)),
+                Arc::new(prepare_targets::<false>(&mut self.targets, k, false).0),
                 KmerSet::new(k),
             )
         });
         let (counts, stats) = count_stream(Input::File(stream), union, k, s, None, on_batch)?;
         let summary = counted_summary("Background", &stats, counts.len(), union.len());
-        found.extend(&counts.into_kmers());
+        found.extend(counts.into_kmers());
         self.flags |= QUERY_INDEX_FLAG_BACKGROUND;
         Ok(summary)
     }
@@ -1566,7 +1585,7 @@ impl QuerySession {
     fn finish_targets(&mut self) -> Result<()> {
         self.group()?;
         if let Some((_, found)) = self.background.take() {
-            mask_targets(&mut self.targets, &found);
+            filter_targets(&mut self.targets, &found, false);
         }
         Ok(())
     }
@@ -1597,16 +1616,12 @@ impl QuerySession {
             self.finish_targets()?;
             let k = self.options.kmer_length;
             let discriminatory = self.options.discriminatory;
-            let (shared, distinct) = share_kmers(&mut self.targets, k, discriminatory);
-            let mut summary = targets_summary(&self.targets, discriminatory, shared, distinct);
+            let (union, shared) = prepare_targets::<false>(&mut self.targets, k, discriminatory);
+            let mut summary = targets_summary(&self.targets, discriminatory, shared, union.len());
             if let Some(warning) = empty_targets_warning(&self.targets) {
                 summary = format!("{summary}\n{warning}");
             }
-            let retained = distinct - if discriminatory { shared } else { 0 };
-            self.prepared = Some((
-                Arc::new(build_union(&self.targets, k, Some(retained))),
-                summary,
-            ));
+            self.prepared = Some((Arc::new(union), summary));
         }
         Ok(self
             .prepared
@@ -1694,6 +1709,31 @@ fn count_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_keys_count_once_even_across_three_targets() {
+        let target = |keys: Vec<u128>| TargetInfo {
+            name: String::new(),
+            length: 100,
+            positioned_kmers: PositionedKmers::U128(keys.iter().map(|&key| (key, 0)).collect()),
+            kmers: TargetKmers::U128(TargetValues::new(keys)),
+        };
+        let common = 1 << 80;
+        let mut targets = [
+            target(vec![common, 1, 1, 2]),
+            target(vec![common, 2, 3]),
+            target(vec![common]),
+        ];
+        let (union, shared) = prepare_targets::<false>(&mut targets, 41, false);
+        assert_eq!((union.len(), shared), (4, 2));
+        let (union, shared) = prepare_targets::<true>(&mut targets, 41, true);
+        assert_eq!((union.len(), shared), (2, 2));
+        assert_eq!(targets.each_ref().map(|t| t.kmers.len()), [1, 1, 0]);
+        assert_eq!(
+            targets.each_ref().map(|t| t.positioned_kmers.len()),
+            [2, 1, 0]
+        );
+    }
 
     #[test]
     fn coverage_uses_higher_tied_mode_and_adjacent_bin() {

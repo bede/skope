@@ -373,14 +373,13 @@ fn process_sample(
 /// Stream background masking and return the number of k-mers removed
 fn mask_background(
     targets: &mut [TargetInfo],
-    union: &KmerSet,
     background_paths: &[PathBuf],
     kmer_length: u8,
     smer_length: u8,
     threads: usize,
     quiet: bool,
 ) -> Result<usize> {
-    let union = Arc::new(union.clone());
+    let union = Arc::new(prepare_targets::<true>(targets, kmer_length, false).0);
     let mut removed = KmerSet::new(kmer_length);
     for path in background_paths {
         let (map, _, _) = process_seqs_input(
@@ -394,9 +393,9 @@ fn mask_background(
             "Masking background",
             "Background",
         )?;
-        removed.extend(&map.into_kmers());
+        removed.extend(map.into_kmers());
     }
-    mask_targets(targets, &removed);
+    filter_targets(targets, &removed, false);
     Ok(removed.len())
 }
 
@@ -551,10 +550,8 @@ pub fn run_build_query(config: &BuildQueryConfig) -> Result<()> {
     }
 
     if !config.background_paths.is_empty() {
-        let union = build_union(&targets, config.kmer_length, None);
         let removed = mask_background(
             &mut targets,
-            &union,
             &config.background_paths,
             config.kmer_length,
             config.smer_length,
@@ -678,10 +675,8 @@ pub fn run_query(config: &ContainmentConfig) -> Result<()> {
 
     // Runtime masking
     if !config.background_paths.is_empty() {
-        let union = build_union(&targets, config.kmer_length, None);
         let removed = mask_background(
             &mut targets,
-            &union,
             &config.background_paths,
             config.kmer_length,
             config.smer_length,
@@ -698,40 +693,21 @@ pub fn run_query(config: &ContainmentConfig) -> Result<()> {
         }
     }
 
-    // Count k-mers shared between targets (only meaningful with >1 target)
-    if !config.quiet && targets.len() > 1 {
-        eprint!("Counting shared k-mers…\r");
-    }
-    let (shared_kmers, unique_across_all) =
-        share_kmers(&mut targets, config.kmer_length, config.discriminatory);
-
     if !config.quiet {
-        eprint!("\r"); // Clear space
+        eprint!("Building k-mer set…\r");
+    }
+    let (union, shared) =
+        prepare_targets::<true>(&mut targets, config.kmer_length, config.discriminatory);
+    if !config.quiet {
         eprintln!(
             "{}",
-            targets_summary(
-                &targets,
-                config.discriminatory,
-                shared_kmers,
-                unique_across_all
-            )
+            targets_summary(&targets, config.discriminatory, shared, union.len())
         );
         if let Some(warning) = empty_targets_warning(&targets) {
             eprintln!("{warning}");
         }
     }
-
-    // Build set of all unique k-mers across targets
-    if !config.quiet {
-        eprint!("Building k-mer set…\r");
-    }
-    let retained = unique_across_all
-        - if config.discriminatory {
-            shared_kmers
-        } else {
-            0
-        };
-    let targets_kmers = Arc::new(build_union(&targets, config.kmer_length, Some(retained)));
+    let targets_kmers = Arc::new(union);
 
     // Dump k-mers (position + k-mer sequence) if requested
     if let Some(ref path) = config.dump_kmers_path {
