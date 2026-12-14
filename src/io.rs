@@ -1,24 +1,23 @@
 //! Native file I/O: inputs, readers, CBQ, target discovery and output writers
 use crate::{
     DEFAULT_KMER_LENGTH, DEFAULT_SMER_LENGTH, INDEX_MAGIC, IndexKind, Input, ProcessingStats,
-    SeqProcessor, classify, derive_sample_name, format_bp, format_bp_per_sec, processor_error,
-    query, validate_k_s,
+    SeqProcessor, classify, decompress::Codec, derive_sample_name, fastx_reader, format_bp,
+    format_bp_per_sec, processor_error, query, validate_k_s,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use binseq::{BinseqRecord, cbq};
 use paraseq::Record;
 use paraseq::parallel::{PairedParallelProcessor, ParallelProcessor, ParallelReader};
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, IsTerminal, Write};
+use std::io::{BufReader, BufWriter, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 /// Index kind if `path` is a skope index, else `None`
 pub fn read_index_kind(path: &Path) -> Option<IndexKind> {
-    use std::io::Read;
     let mut buf = [0u8; 5];
     std::fs::File::open(path).ok()?.read_exact(&mut buf).ok()?;
     if &buf[..4] == INDEX_MAGIC {
@@ -33,7 +32,6 @@ pub fn read_index_kind(path: &Path) -> Option<IndexKind> {
 pub fn resolve_k_s(targets: &Path, k: Option<u8>, s: Option<u8>, quiet: bool) -> Result<(u8, u8)> {
     if read_index_kind(targets).is_some() {
         // Both index kinds share the header prefix (magic, kind, version, k, s)
-        use std::io::Read;
         let mut buf = [0u8; 8];
         std::fs::File::open(targets)?.read_exact(&mut buf)?;
         let (index_k, index_s) = (buf[6], buf[7]);
@@ -81,12 +79,16 @@ fn is_sample_limit_error(err: &paraseq::Error) -> bool {
     }
 }
 
-type FastxReader = paraseq::fastx::Reader<Box<dyn std::io::Read + Send>>;
+type FastxReader = crate::FastxReader<BufReader<Box<dyn Read + Send>>>;
 
 /// Read a path, treating `-` as stdin, in paraseq's default batches of 1024 records
 fn open_reader(path: &Path) -> Result<FastxReader> {
-    let in_path = (path != Path::new("-")).then_some(path);
-    Ok(paraseq::ReaderBuilder::optional_path(in_path).build()?)
+    let stream: Box<dyn Read + Send> = if path == Path::new("-") {
+        Box::new(std::io::stdin())
+    } else {
+        Box::new(File::open(path).with_context(|| format!("Failed to open {}", path.display()))?)
+    };
+    fastx_reader(BufReader::with_capacity(1 << 20, stream))
 }
 
 /// Read seqs in 1 mib batches extrapolating from first record
@@ -300,10 +302,9 @@ fn handle_process_result(result: std::result::Result<(), paraseq::Error>) -> Res
     }
 }
 
-/// Whether a file is BINSEQ CBQ (`.cbq`, or `.cba` without quality) by its magic.
+/// Whether a file is BINSEQ CBQ (`.cbq`, or `.cba` without quality) by its magic bytes.
 /// Never reads stdin or pipes, which are fastx
 fn is_cbq(path: &Path) -> bool {
-    use std::io::Read;
     let mut magic = [0; 7];
     path != Path::new("-")
         && !is_special_input_path(path)
@@ -583,11 +584,10 @@ pub fn is_special_input_path(_path: &Path) -> bool {
     false
 }
 
-/// Cheap sniff for sequence content: a plain `>`/`@` header, or a compression or CBQ magic.
+/// Cheap sniff for sequence content: a plain `>`/`@` header, or compression or CBQ magic bytes.
 /// Extensions are too varied to check (`.fna` and friends are legitimate), so this reads the
 /// first bytes, purely to give a clear error for non-sequence files.
 fn looks_like_seqs(path: &Path) -> bool {
-    use std::io::Read;
     let mut buf = [0u8; 8];
     let Ok(mut file) = std::fs::File::open(path) else {
         return true; // let the reader report the real I/O error
@@ -596,15 +596,7 @@ fn looks_like_seqs(path: &Path) -> bool {
         return true;
     };
     let buf = &buf[..n];
-
-    const MAGICS: [&[u8]; 5] = [
-        &[0x1f, 0x8b],                   // gzip
-        &[0x28, 0xb5, 0x2f, 0xfd],       // zstd
-        &[0xfd, b'7', b'z', b'X', b'Z'], // xz
-        b"BZh",                          // bzip2
-        cbq::FILE_MAGIC,
-    ];
-    if MAGICS.iter().any(|magic| buf.starts_with(magic)) {
+    if Codec::sniff(buf).is_some() || buf.starts_with(cbq::FILE_MAGIC) {
         return true;
     }
 
@@ -657,8 +649,8 @@ pub enum StdinTargets {
 ///
 /// Accepts, in order: `-` (only where `stdin` is [`StdinTargets::Accept`]), a prebuilt `.sk`
 /// index, a directory (one group per top-level sequence file or subdirectory), or a single
-/// sequence file (one group). Pipes are always rejected: paraseq cannot sniff compression on a
-/// non-seekable path, so they fail later with a confusing parse error.
+/// sequence file (one group). Pipes are always rejected, since sniffing one
+/// consumes its first bytes.
 pub fn resolve_targets(
     path: &Path,
     expect: IndexKind,

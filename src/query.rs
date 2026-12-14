@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::sync::Arc;
 
 #[cfg(feature = "cli")]
@@ -1563,7 +1563,7 @@ impl QuerySession {
     pub fn add_targets(
         &mut self,
         name: &str,
-        stream: impl Read,
+        stream: impl BufRead,
         on_batch: impl FnMut(&ProcessingStats),
     ) -> Result<()> {
         anyhow::ensure!(
@@ -1630,7 +1630,7 @@ impl QuerySession {
     /// Find target k-mers in a background stream, to drop them from targets. Returns its summary
     pub fn add_background(
         &mut self,
-        stream: impl Read,
+        stream: impl BufRead,
         on_batch: impl FnMut(&ProcessingStats),
     ) -> Result<String> {
         anyhow::ensure!(self.prepared.is_none(), "Background must precede samples");
@@ -1703,7 +1703,7 @@ impl QuerySession {
     }
 
     /// Count a sample's target k-mers, preparing targets first. Returns its summary
-    pub fn add_sample<R: Read>(
+    pub fn add_sample<R: BufRead>(
         &mut self,
         name: &str,
         input: Input<R>,
@@ -1759,7 +1759,7 @@ impl QuerySession {
 
 /// Count a stream's target k-mers on one thread
 fn count_stream(
-    input: Input<impl Read>,
+    input: Input<impl BufRead>,
     union: &Arc<KmerSet>,
     kmer_length: u8,
     smer_length: u8,

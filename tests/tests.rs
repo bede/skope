@@ -2864,3 +2864,39 @@ fn test_cbq_truncated_or_corrupt_fails() {
         fails(&corrupt, &["-t", threads, "-l", "1"], "frame");
     }
 }
+
+#[test]
+fn test_gzip_members_match_plain_input() {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    let mut fastq = Vec::new();
+    let sample = std::fs::File::open("data/rsviruses17900.1k.fastq.zst").unwrap();
+    zstd::Decoder::new(sample)
+        .unwrap()
+        .read_to_end(&mut fastq)
+        .unwrap();
+    let gzip = |part: &[u8]| {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(part).unwrap();
+        encoder.finish().unwrap()
+    };
+    // Read from stdin so all three share a sample name
+    let query = |bytes: &[u8]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_skope"))
+            .args(["query", "-i", "data/zmrp21.viruses.fa", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(bytes).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        output.stdout
+    };
+    let plain = query(&fastq);
+    assert!(plain.split(|&b| b == b'\n').count() > 2);
+    assert_eq!(query(&gzip(&fastq)), plain);
+    let members: Vec<u8> = fastq.chunks(4096).flat_map(gzip).collect();
+    assert_eq!(query(&members), plain);
+}

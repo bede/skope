@@ -4,6 +4,7 @@ use skope::{
     derive_sample_name,
 };
 use std::fs::File;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use tempfile::{NamedTempFile, TempDir};
 
@@ -11,8 +12,8 @@ const TARGETS: &str = "data/zmrp21.viruses.fa";
 const TARGET_DIR: &str = "data/target-dir";
 const SAMPLE: &str = "data/rsviruses17900.1k.fastq.zst";
 
-fn open(path: impl AsRef<Path>) -> File {
-    File::open(path).unwrap()
+fn open(path: impl AsRef<Path>) -> BufReader<File> {
+    BufReader::new(File::open(path).unwrap())
 }
 
 fn cli_config(targets: &Path, options: &QueryOptions) -> ContainmentConfig {
@@ -95,7 +96,7 @@ fn session(targets: &[PathBuf], background: &[PathBuf], options: &QueryOptions) 
 
 fn session_query(
     mut session: QuerySession,
-    samples: Vec<(String, Input<File>)>,
+    samples: Vec<(String, Input<BufReader<File>>)>,
 ) -> (QuerySession, String) {
     for (name, input) in samples {
         session.add_sample(&name, input, |_| {}).unwrap();
@@ -108,7 +109,7 @@ fn sample() -> Vec<(String, Input)> {
     vec![("sample".to_string(), Input::File(SAMPLE.into()))]
 }
 
-fn sample_stream() -> Vec<(String, Input<File>)> {
+fn sample_stream() -> Vec<(String, Input<BufReader<File>>)> {
     vec![("sample".to_string(), Input::File(open(SAMPLE)))]
 }
 

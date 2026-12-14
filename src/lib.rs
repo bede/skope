@@ -1,6 +1,7 @@
 //! Accelerated genome containment estimation using open syncmers or all k-mers
 #[cfg(feature = "cli")]
 pub mod classify;
+mod decompress;
 #[cfg(feature = "cli")]
 mod io;
 pub mod kmers;
@@ -11,6 +12,7 @@ mod shards;
 pub mod stats;
 
 use anyhow::Result;
+use decompress::Decompressed;
 use paraseq::Record;
 use std::collections::HashSet;
 use std::hash::BuildHasher;
@@ -55,10 +57,10 @@ impl BuildHasher for FixedRapidHasher {
 pub type RapidHashSet<T> = HashSet<T, FixedRapidHasher>;
 
 // ── On-disk index header ────────────────────────────────────────────────────
-// Every skope index begins with a shared prefix: 4-byte magic, 1-byte kind, 1-byte
-// version. Detection reads the magic and kind; each kind interprets the rest by version.
+// Every skope index begins with a shared prefix: 4 magic bytes, 1-byte kind, 1-byte
+// version. Detection reads the magic bytes and kind; each kind interprets the rest by version.
 
-/// Magic identifying any on-disk skope index
+/// Magic bytes identifying any on-disk skope index
 pub const INDEX_MAGIC: &[u8; 4] = b"SKPE";
 
 /// Decode fixed-width entries through a bounded buffer
@@ -81,7 +83,7 @@ fn read_index_entries(
     Ok(())
 }
 
-/// Index kind, stored on disk as the single byte after the magic. Encode with `kind as u8`
+/// Index kind, stored on disk as the single byte after the magic bytes. Encode with `kind as u8`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum IndexKind {
@@ -197,12 +199,11 @@ pub(crate) fn processor_error(err: paraseq::Error) -> anyhow::Error {
     }
 }
 
-type StreamReader<'a> = paraseq::fastx::Reader<Box<dyn std::io::Read + 'a>>;
+pub(crate) type FastxReader<R> = paraseq::fastx::Reader<Decompressed<R>>;
 
-/// Fastx reader over a stream, decompressed as its magic dictates
-fn stream_reader<'a>(stream: impl std::io::Read + 'a) -> Result<StreamReader<'a>> {
-    let (stream, _format) = niffler::get_reader(Box::new(stream))?;
-    Ok(paraseq::fastx::Reader::new(stream)?)
+/// Fastx reader over a stream, compressed or not
+pub(crate) fn fastx_reader<R: std::io::BufRead>(stream: R) -> Result<FastxReader<R>> {
+    Ok(paraseq::fastx::Reader::new(Decompressed::new(stream)?)?)
 }
 
 fn feed<P: SeqProcessor>(
@@ -218,8 +219,8 @@ fn feed<P: SeqProcessor>(
 
 /// Feed `processor` from fastx streams on one thread, flushing and reporting running totals once
 /// per batch. Batches and pairing errors match paraseq's, as does `process_input`'s base limit
-pub(crate) fn process_stream<'a, P: SeqProcessor>(
-    input: Input<impl std::io::Read + 'a>,
+pub(crate) fn process_stream<P: SeqProcessor>(
+    input: Input<impl std::io::BufRead>,
     processor: &mut P,
     limit_bp: Option<u64>,
     mut on_batch: impl FnMut(&ProcessingStats),
@@ -236,7 +237,7 @@ pub(crate) fn process_stream<'a, P: SeqProcessor>(
     };
     match input {
         Input::File(stream) => {
-            let mut reader = stream_reader(stream)?;
+            let mut reader = fastx_reader(stream)?;
             reader.update_batch_size_in_bp(1024 * 1024)?;
             let mut set = reader.new_record_set();
             while set.fill(&mut reader)? {
@@ -250,7 +251,7 @@ pub(crate) fn process_stream<'a, P: SeqProcessor>(
             }
         }
         Input::Interleaved(stream) => {
-            let mut reader = stream_reader(stream)?;
+            let mut reader = fastx_reader(stream)?;
             let mut set = reader.new_record_set();
             while set.fill(&mut reader)? {
                 let records = set.iter().collect::<paraseq::Result<Vec<_>>>()?;
@@ -268,7 +269,7 @@ pub(crate) fn process_stream<'a, P: SeqProcessor>(
             }
         }
         Input::Paired(stream1, stream2) => {
-            let (mut reader1, mut reader2) = (stream_reader(stream1)?, stream_reader(stream2)?);
+            let (mut reader1, mut reader2) = (fastx_reader(stream1)?, fastx_reader(stream2)?);
             let (mut set1, mut set2) = (reader1.new_record_set(), reader2.new_record_set());
             loop {
                 match (set1.fill(&mut reader1)?, set2.fill(&mut reader2)?) {

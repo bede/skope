@@ -7,7 +7,7 @@ const BUILD = new URL(import.meta.url).searchParams.get("v") ?? "dev";
 
 const MAX_ROWS = 2000;
 const INDEX_RE = /\.sk$/i;
-const UNSUPPORTED_RE = /\.(zst|xz|bz2)$/i;
+const UNSUPPORTED_RE = /\.(zst|xz)$/i;
 const PHASE_LABELS = {
   [PHASE.TARGETS]: "Collecting target k-mers",
   [PHASE.BACKGROUND]: "Masking background",
@@ -73,7 +73,7 @@ function unsupported(files) {
   const bad = files.filter((file) => UNSUPPORTED_RE.test(file.name));
   if (!bad.length) return "";
   const more = bad.length > 1 ? ` and ${bad.length - 1} more` : "";
-  return `${bad[0].name}${more}: zstd, xz and bzip2 are unsupported in the browser. Use plain or gzipped fasta/fastq`;
+  return `${bad[0].name}${more}: zstd and xz are unsupported in the browser. Use plain or gzipped fasta/fastq`;
 }
 
 function setZone(kind, files, summary, error) {

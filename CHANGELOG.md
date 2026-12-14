@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ~2.5x faster under wasm32 due to simd128 intrinsics added in packed-seq 5.1.1, seq-hash 0.2.1 and simd-minimizers 3.1.0. Single core throughput for rsviruses17900.fasta is 360 Mbp/s on M5.
 - Index building is parallel and sharded, with lower peak memory. Indexes no longer depend on thread count.
 - Index format version 2 for both index kinds. Rebuild existing indexes. Classification indexes are smaller, storing group bitmasks in `ceil(groups/8)` bytes, and load in parallel.
+- Faster gzip decompression with sirocco, replacing niffler. gzip is always on, `xz` replaces `compression`, and `gz` is removed.
 
 ### Fixed
 

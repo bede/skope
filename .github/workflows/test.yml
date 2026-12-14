@@ -25,10 +25,8 @@ jobs:
         run: mv .cargo/config-portable.toml .cargo/config.toml
       - name: Run tests
         run: cargo test
-      - name: Check without compression
+      - name: Check without xz
         run: cargo check --no-default-features --features cli
-      - name: Check gzip-only feature
-        run: cargo check --no-default-features --features cli,gz
   wasm:
     name: WebAssembly
     runs-on: ubuntu-24.04
