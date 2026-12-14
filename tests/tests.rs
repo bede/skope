@@ -2188,7 +2188,10 @@ fn median_abundance(target: &std::path::Path, input: Input, k: u8) -> f64 {
         individual: false,
     })
     .unwrap();
-    let content = std::fs::read_to_string(out.path()).unwrap();
+    median_from_tsv(&std::fs::read_to_string(out.path()).unwrap())
+}
+
+fn median_from_tsv(content: &str) -> f64 {
     let mut lines = content.lines();
     let column = lines
         .next()
@@ -2204,6 +2207,26 @@ fn median_abundance(target: &std::path::Path, input: Input, k: u8) -> f64 {
         .unwrap()
         .parse()
         .unwrap()
+}
+
+#[test]
+fn test_query_depth_saturates_across_files() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("target.fa");
+    write_fasta(&target, "t", &"A".repeat(41));
+    let sample = dir.path().join("sample");
+    std::fs::create_dir(&sample).unwrap();
+    for name in ["a.fa", "b.fa"] {
+        write_fasta(&sample.join(name), "s", &"A".repeat(40_040));
+    }
+    let tsv = successful_tsv(
+        sample_command("query", &target)
+            .args(["--all-kmers", "-k", "41"])
+            .arg(sample)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(median_from_tsv(&tsv), 65_535.0);
 }
 
 #[test]
@@ -2496,6 +2519,9 @@ fn test_paired_limits() {
                         .unwrap_or_default();
                     assert_eq!(seqs % 2, 0);
                     assert_eq!(bases, seqs / 2 * 301);
+                    if command == "query" {
+                        assert_eq!(median_from_tsv(&tsv), (seqs / 2) as f64, "{tsv}");
+                    }
                     match limit {
                         "0" => assert_eq!(seqs, 0),
                         "1" => assert!(seqs > 0 && seqs < 10000, "{command}: {seqs}"),
@@ -2830,6 +2856,9 @@ fn test_cbq_rejects_mate_layouts_and_honours_limits() {
                     .copied()
                     .unwrap_or_default();
                 assert_eq!(bases, seqs * 150);
+                if command == "query" {
+                    assert_eq!(median_from_tsv(&tsv), (seqs / 2) as f64, "{tsv}");
+                }
                 match limit {
                     "0" => assert_eq!(seqs, 0),
                     "1" => assert!(seqs > 0 && seqs < 2000, "{command}: {seqs}"),

@@ -5,7 +5,7 @@ use crate::io::{
     resolve_targets, validate_index_output,
 };
 use crate::kmers::{decode_u64, decode_u128};
-use crate::shards::build::{DedupVec, Staging};
+use crate::shards::build::{DedupVec, Merge, Staging};
 use crate::{complexity_info_line, format_bp_per_sec};
 use rayon::prelude::*;
 use std::fs::File;
@@ -249,6 +249,37 @@ fn process_sharded_group(
     }])
 }
 
+impl<K: Eq + Hash> Merge<K> for CountShard<K> {
+    fn merge(&mut self, keys: &mut Vec<K>) {
+        for key in keys.drain(..) {
+            add_count(self, key, 1);
+        }
+    }
+}
+
+type BufferedCounts<K> = Staging<K, CountShard<K>>;
+
+impl<K: Copy + Eq + Hash + Into<u128> + Send> CountHits<K> for BufferedCounts<K> {
+    fn hit(&mut self, key: K) {
+        self.push(key, key);
+    }
+
+    fn finish(&mut self) {
+        Staging::finish(self);
+    }
+}
+
+type CountStaging = Counts<BufferedCounts<u64>, BufferedCounts<u128>>;
+
+impl CountStaging {
+    fn into_counts(self) -> AbundanceMap {
+        match self {
+            Self::U64(buffers) => AbundanceMap::U64(Sharded(buffers.into_shards())),
+            Self::U128(buffers) => AbundanceMap::U128(Sharded(buffers.into_shards())),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_seqs_input(
     input: &Input,
@@ -263,16 +294,19 @@ fn process_seqs_input(
 ) -> Result<(AbundanceMap, u64, u64)> {
     let start_time = Instant::now();
     let total_target_kmers = targets_kmers.len();
-    let global_counts = Arc::new(Mutex::new(AbundanceMap::new(kmer_length)));
-    let processor = CountProcessor::new(
-        kmer_length,
-        smer_length,
-        targets_kmers,
-        Arc::clone(&global_counts),
-    );
+    let counts = if kmer_length <= 32 {
+        CountStaging::U64(Staging::new())
+    } else {
+        CountStaging::U128(Staging::new())
+    };
+    let processor = CountProcessor {
+        kmers: Kmers::new(kmer_length, smer_length),
+        targets: targets_kmers,
+        counts: counts.clone(),
+    };
     let progress = Progress::new(label, quiet, limit_bp)?;
     let stats = process_input(input, processor, progress, threads)?;
-    let abundance_map = Arc::into_inner(global_counts).unwrap().into_inner();
+    let abundance_map = counts.into_counts();
 
     if !quiet {
         let bp_per_sec = stats.total_bp as f64 / start_time.elapsed().as_secs_f64();
@@ -291,15 +325,32 @@ fn process_seqs_input(
     Ok((abundance_map, stats.total_seqs, stats.total_bp))
 }
 
+impl<K: Eq + Hash + Send> CountMap<K> {
+    fn merge(&mut self, other: Self) {
+        self.0
+            .par_iter_mut()
+            .zip(other.0)
+            .for_each(|(counts, mut new)| {
+                if new.len() > counts.len() {
+                    std::mem::swap(counts, &mut new);
+                }
+                for (key, depth) in new {
+                    add_count(counts, key, depth);
+                }
+            });
+    }
+}
+
 impl AbundanceMap {
-    /// Keep the larger map and move the first file's counts without rehashing
-    fn merge(&mut self, mut other: Self) {
-        if other.len() > self.len() {
-            std::mem::swap(self, &mut other);
+    /// Move the first file's counts and merge subsequent files by shard
+    fn merge(&mut self, other: Self) {
+        if self.len() == 0 {
+            *self = other;
+            return;
         }
         match (self, other) {
-            (Self::U64(counts), Self::U64(new)) => merge_counts(new, counts),
-            (Self::U128(counts), Self::U128(new)) => merge_counts(new, counts),
+            (Self::U64(counts), Self::U64(new)) => counts.merge(new),
+            (Self::U128(counts), Self::U128(new)) => counts.merge(new),
             _ => unreachable!("k-mer widths must match"),
         }
     }

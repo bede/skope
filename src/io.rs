@@ -220,7 +220,11 @@ struct Seqs<P> {
 impl<P: SeqProcessor> Seqs<P> {
     fn process(&mut self, id: &[u8], seqs: &[&[u8]]) -> paraseq::Result<()> {
         let bp = seqs.iter().map(|seq| seq.len() as u64).sum();
-        self.progress.add(seqs.len() as u64, bp)?;
+        // A limit interrupts the reader before its normal worker completion hook
+        if let Err(limit) = self.progress.add(seqs.len() as u64, bp) {
+            self.processor.finish()?;
+            return Err(limit);
+        }
         self.processor.process(id, seqs)
     }
 

@@ -24,7 +24,8 @@ pub use io::{
 /// Alias for abund counts
 type CountDepth = u16;
 
-type CountMap<T> = RapidHashMap<T, CountDepth>;
+type CountShard<K> = RapidHashMap<K, CountDepth>;
+type CountMap<K> = Sharded<CountShard<K>>;
 
 /// Sort order for results
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -456,103 +457,46 @@ fn empty_targets_warning(targets: &[TargetInfo]) -> Option<String> {
     ))
 }
 
-/// Processor for counting k-mer depths from sequences
+/// QuerySession writes directly to its own shards, native workers buffer hits
+trait CountHits<K>: Clone + Send {
+    fn hit(&mut self, key: K);
+    fn finish(&mut self) {}
+}
+
+fn add_count<K: Eq + Hash>(map: &mut CountShard<K>, key: K, count: CountDepth) {
+    let entry = map.entry(key).or_default();
+    *entry = entry.saturating_add(count);
+}
+
+impl<K: Copy + Eq + Hash + Into<u128> + Send> CountHits<K> for CountMap<K> {
+    fn hit(&mut self, key: K) {
+        add_count(&mut self.0[shard(key)], key, 1);
+    }
+}
+
+impl<K: Copy + Eq + Hash + Into<u128>> CountMap<K> {
+    #[inline]
+    fn get(&self, key: &K) -> Option<&CountDepth> {
+        self.0[shard(*key)].get(key)
+    }
+
+    fn into_kmers(self) -> Sharded<RapidHashSet<K>> {
+        Sharded(
+            self.0
+                .into_iter()
+                .map(|map| map.into_keys().collect())
+                .collect(),
+        )
+    }
+}
+
 #[derive(Clone)]
-struct CountProcessor {
-    kmers: Kmers,
-    targets_kmers: Arc<KmerSet>,
-    local_counts: AbundanceMap,
-    global_counts: Arc<Mutex<AbundanceMap>>,
+enum Counts<S, L> {
+    U64(S),
+    U128(L),
 }
 
-impl CountProcessor {
-    fn new(
-        kmer_length: u8,
-        smer_length: u8,
-        targets_kmers: Arc<KmerSet>,
-        global_counts: Arc<Mutex<AbundanceMap>>,
-    ) -> Self {
-        Self {
-            kmers: Kmers::new(kmer_length, smer_length),
-            targets_kmers,
-            local_counts: AbundanceMap::new(kmer_length),
-            global_counts,
-        }
-    }
-}
-
-impl SeqProcessor for CountProcessor {
-    fn process(&mut self, _id: &[u8], seqs: &[&[u8]]) -> paraseq::Result<()> {
-        let distinct = seqs.len() > 1;
-        match (
-            self.kmers.pool(seqs),
-            &*self.targets_kmers,
-            &mut self.local_counts,
-        ) {
-            (KmerVec::U64(kmers), KmerSet::U64(targets), AbundanceMap::U64(counts)) => {
-                count_target_kmers(kmers, targets, counts, distinct)
-            }
-            (KmerVec::U128(kmers), KmerSet::U128(targets), AbundanceMap::U128(counts)) => {
-                count_target_kmers(kmers, targets, counts, distinct)
-            }
-            _ => unreachable!("k-mer width does not match targets"),
-        }
-        Ok(())
-    }
-
-    fn flush(&mut self) -> paraseq::Result<()> {
-        match (&mut self.local_counts, &mut *self.global_counts.lock()) {
-            (AbundanceMap::U64(local), AbundanceMap::U64(global)) => {
-                merge_counts(local.drain(), global)
-            }
-            (AbundanceMap::U128(local), AbundanceMap::U128(global)) => {
-                merge_counts(local.drain(), global)
-            }
-            _ => unreachable!("k-mer width does not match targets"),
-        }
-        Ok(())
-    }
-}
-
-/// Merge counts with saturation
-fn merge_counts<T: Eq + Hash>(
-    counts: impl IntoIterator<Item = (T, CountDepth)>,
-    global: &mut CountMap<T>,
-) {
-    for (kmer, count) in counts {
-        global
-            .entry(kmer)
-            .and_modify(|e| *e = e.saturating_add(count))
-            .or_insert(count);
-    }
-}
-
-/// Count occurrences, or distinct hits for pooled mates
-fn count_target_kmers<T: Copy + Ord + Hash + Into<u128>>(
-    kmers: &mut Vec<T>,
-    targets: &Sharded<RapidHashSet<T>>,
-    counts: &mut CountMap<T>,
-    distinct: bool,
-) {
-    kmers.retain(|kmer| targets.contains(kmer));
-    if distinct {
-        kmers.sort_unstable();
-        kmers.dedup();
-    }
-    for &kmer in kmers.iter() {
-        counts
-            .entry(kmer)
-            .and_modify(|e| *e = e.saturating_add(1))
-            .or_insert(1);
-    }
-}
-
-/// Enum to abstract over u64 and u128 abundance maps
-#[derive(Clone)]
-enum AbundanceMap {
-    U64(CountMap<u64>),
-    U128(CountMap<u128>),
-}
+type AbundanceMap = Counts<CountMap<u64>, CountMap<u128>>;
 
 impl AbundanceMap {
     fn new(kmer_length: u8) -> Self {
@@ -565,25 +509,69 @@ impl AbundanceMap {
 
     fn len(&self) -> usize {
         match self {
-            Self::U64(map) => map.len(),
-            Self::U128(map) => map.len(),
+            Self::U64(map) => map.0.iter().map(CountShard::len).sum(),
+            Self::U128(map) => map.0.iter().map(CountShard::len).sum(),
         }
     }
 
-    /// The counted k-mers
     fn into_kmers(self) -> KmerSet {
-        fn partition<K: Copy + Eq + Hash + Into<u128>>(
-            map: CountMap<K>,
-        ) -> Sharded<RapidHashSet<K>> {
-            let mut sets = Sharded::<RapidHashSet<K>>::default();
-            for key in map.into_keys() {
-                sets.0[shard(key)].insert(key);
-            }
-            sets
-        }
         match self {
-            Self::U64(map) => KmerSet::U64(partition(map)),
-            Self::U128(map) => KmerSet::U128(partition(map)),
+            Self::U64(map) => KmerSet::U64(map.into_kmers()),
+            Self::U128(map) => KmerSet::U128(map.into_kmers()),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CountProcessor<S, L> {
+    kmers: Kmers,
+    targets: Arc<KmerSet>,
+    counts: Counts<S, L>,
+}
+
+impl<S: CountHits<u64>, L: CountHits<u128>> SeqProcessor for CountProcessor<S, L> {
+    fn process(&mut self, _id: &[u8], seqs: &[&[u8]]) -> paraseq::Result<()> {
+        let distinct = seqs.len() > 1;
+        match (self.kmers.pool(seqs), &*self.targets, &mut self.counts) {
+            (KmerVec::U64(kmers), KmerSet::U64(targets), Counts::U64(counts)) => {
+                count_target_kmers(kmers, targets, counts, distinct)
+            }
+            (KmerVec::U128(kmers), KmerSet::U128(targets), Counts::U128(counts)) => {
+                count_target_kmers(kmers, targets, counts, distinct)
+            }
+            _ => unreachable!("k-mer width does not match targets"),
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> paraseq::Result<()> {
+        match &mut self.counts {
+            Counts::U64(counts) => counts.finish(),
+            Counts::U128(counts) => counts.finish(),
+        }
+        Ok(())
+    }
+}
+
+/// Count occurrences, or distinct hits for pooled mates
+fn count_target_kmers<K: Copy + Ord + Hash + Into<u128>>(
+    kmers: &mut Vec<K>,
+    targets: &Sharded<RapidHashSet<K>>,
+    counts: &mut impl CountHits<K>,
+    distinct: bool,
+) {
+    if distinct {
+        kmers.retain(|kmer| targets.contains(kmer));
+        kmers.sort_unstable();
+        kmers.dedup();
+        for &key in kmers.iter() {
+            counts.hit(key);
+        }
+    } else {
+        for &key in kmers.iter() {
+            if targets.contains(&key) {
+                counts.hit(key);
+            }
         }
     }
 }
@@ -709,7 +697,7 @@ fn calculate_patchiness_from_labels(labels: &[bool]) -> Option<PatchinessResult>
     })
 }
 
-fn patchiness_for_kmers<K: Copy + Eq + Hash>(
+fn patchiness_for_kmers<K: Copy + Eq + Hash + Into<u128>>(
     positioned_kmers: &[(K, usize)],
     abundances: &CountMap<K>,
     threshold: CountDepth,
@@ -1694,16 +1682,13 @@ fn count_stream(
     limit_bp: Option<u64>,
     on_batch: impl FnMut(&ProcessingStats),
 ) -> Result<(AbundanceMap, ProcessingStats)> {
-    let counts = Arc::new(Mutex::new(AbundanceMap::new(kmer_length)));
-    let mut processor = CountProcessor::new(
-        kmer_length,
-        smer_length,
-        Arc::clone(union),
-        Arc::clone(&counts),
-    );
+    let mut processor = CountProcessor {
+        kmers: Kmers::new(kmer_length, smer_length),
+        targets: Arc::clone(union),
+        counts: AbundanceMap::new(kmer_length),
+    };
     let stats = process_stream(input, &mut processor, limit_bp, on_batch)?;
-    drop(processor);
-    Ok((Arc::into_inner(counts).unwrap().into_inner(), stats))
+    Ok((processor.counts, stats))
 }
 
 #[cfg(test)]
@@ -1753,7 +1738,11 @@ mod tests {
         };
         let max = CountDepth::MAX;
         let mut counts = CountMap::default();
-        merge_counts([(1, max - 1), (2, max - 1), (1, 2)], &mut counts);
+        for key in [1u64, 2] {
+            add_count(&mut counts.0[shard(key)], key, max - 1);
+        }
+        counts.hit(1);
+        counts.hit(1);
         let counts = AbundanceMap::U64(counts);
         let thresholds = normalize_abundance_thresholds(&[65_536, usize::MAX]);
         assert_eq!(thresholds, [65_535]);
@@ -1766,7 +1755,10 @@ mod tests {
     #[test]
     fn patchiness_excludes_all_positions_of_repeated_kmers() {
         let key = |i: usize| (i as u128) << 64;
-        let counts: CountMap<_> = (0..25).map(|i| (key(i), 1)).collect();
+        let mut counts = CountMap::default();
+        for i in 0..25 {
+            counts.hit(key(i));
+        }
         let mut positions: Vec<_> = (0..50).map(|i| (key(i), i)).collect();
         let expected = patchiness_for_kmers(&positions, &counts, 1).unwrap();
         positions.extend([(key(50), 50), (key(50), 51)]);
