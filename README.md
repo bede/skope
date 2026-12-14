@@ -99,7 +99,7 @@ Options:
       --all-kmers                       Evaluate all k-mers, bypassing syncmer selection (alias for s=0)
       --complexity <FLOAT>              Discard target k-mers below this kdust complexity [0, 1] (0 = retain all) [default: 0]
   -f, --fraction <FLOAT>                FracMinHash fraction of target k-mers to keep [0, 1] [default: 1]
-  -a, --abundance-thresholds <INT,...>  Comma-separated additional abundance thresholds for containment estimation [default: 10]
+  -a, --abundance-thresholds <INT,...>  Comma-separated additional abundance thresholds, capped at 65,535 [default: 10]
   -b, --background <BACKGROUND>         Path to fastx/CBQ file(s) whose k-mers we wish to drop from our targets
   -n, --names <NAME,...>                Comma-separated sample names (default is file/dir name without extension)
       --interleaved                     Sample files outside R1,R2 pairs are interleaved pairs

@@ -275,7 +275,7 @@ struct SampleResults {
 fn normalize_abundance_thresholds(thresholds: &[usize]) -> Vec<usize> {
     let mut thresholds: Vec<usize> = thresholds
         .iter()
-        .copied()
+        .map(|&threshold| threshold.min(usize::from(CountDepth::MAX)))
         .filter(|&threshold| threshold > 1)
         .collect();
     thresholds.sort_unstable();
@@ -563,49 +563,29 @@ const MIN_TARGET_KMERS_FOR_PATCHINESS: usize = 50;
 const MIN_HITS_FOR_PATCHINESS: usize = 10;
 const MIN_MISSES_FOR_PATCHINESS: usize = 10;
 
+/// Estimate coverage from sorted nonzero depths
 fn estimate_lambda(
-    abundance_histogram: &[(CountDepth, usize)],
+    depths: &[CountDepth],
     target_kmers: usize,
     median_nz_abundance: f64,
 ) -> Option<f64> {
     if target_kmers < MIN_TARGET_KMERS_FOR_ANI_ADJUSTMENT
+        || depths.len() < MIN_NONZERO_KMERS_FOR_ANI_ADJUSTMENT
         || median_nz_abundance > MAX_MEDIAN_DEPTH_FOR_ANI_ADJUSTMENT
     {
         return None;
     }
 
-    let nonzero_count: usize = abundance_histogram
-        .iter()
-        .filter(|(abundance, _)| *abundance > 0)
-        .map(|(_, count)| *count)
-        .sum();
-    if nonzero_count < MIN_NONZERO_KMERS_FOR_ANI_ADJUSTMENT {
-        return None;
-    }
-
-    let (mode_abundance, mode_count) = abundance_histogram
-        .iter()
-        .filter(|(abundance, _)| *abundance > 0)
-        .max_by_key(|(abundance, count)| (*count, *abundance))?;
-
-    let next_abundance = mode_abundance.checked_add(1)?;
-    let next_count = abundance_histogram
-        .iter()
-        .find(|(abundance, _)| *abundance == next_abundance)
-        .map(|(_, count)| *count)
-        .unwrap_or(0);
-
-    if *mode_count < MIN_DEPTH_BIN_FOR_ANI_ADJUSTMENT
+    // max_by_key breaks ties in favour of the higher depth
+    let mode = depths.chunk_by(|a, b| a == b).max_by_key(|bin| bin.len())?;
+    let next = mode[0].checked_add(1)?;
+    let next_count = depths.partition_point(|&d| d <= next) - depths.partition_point(|&d| d < next);
+    if mode.len() < MIN_DEPTH_BIN_FOR_ANI_ADJUSTMENT
         || next_count < MIN_DEPTH_BIN_FOR_ANI_ADJUSTMENT
     {
         return None;
     }
-
-    let lambda = next_count as f64 / *mode_count as f64 * next_abundance as f64;
-    lambda
-        .is_finite()
-        .then_some(lambda)
-        .filter(|lambda| *lambda > 0.0)
+    Some(next_count as f64 / mode.len() as f64 * next as f64)
 }
 
 fn poisson_tail_at_least(lambda: f64, threshold: usize) -> Option<f64> {
@@ -757,115 +737,72 @@ fn calculate_patchiness(
 }
 
 fn calculate_containment_statistics(
-    targets: &[TargetInfo],
-    abundance_map: &AbundanceMap,
+    target: &TargetInfo,
+    counts: &AbundanceMap,
     abundance_thresholds: &[usize],
     kmer_length: u8,
-    calculate_patchiness_metrics: bool,
-) -> Vec<ContainmentResult> {
-    targets
-        .iter()
-        .map(|target| {
-            let target_kmers = target.kmers.len();
-            let mut abundances: Vec<CountDepth> = Vec::new();
-            let mut contained_count = 0;
+    confidence: bool,
+) -> ContainmentResult {
+    let target_kmers = target.kmers.len();
+    let containment = |hits: usize| {
+        if target_kmers == 0 {
+            0.0
+        } else {
+            hits as f64 / target_kmers as f64
+        }
+    };
 
-            // Collect abundances for all unique k-mers in this target
-            match (&target.kmers, abundance_map) {
-                (TargetKmers::U64(set), AbundanceMap::U64(map)) => {
-                    for &kmer in set.iter() {
-                        let abundance = map.get(&kmer).copied().unwrap_or(0);
-                        abundances.push(abundance);
-                        if abundance > 0 {
-                            contained_count += 1;
-                        }
-                    }
-                }
-                (TargetKmers::U128(set), AbundanceMap::U128(map)) => {
-                    for &kmer in set.iter() {
-                        let abundance = map.get(&kmer).copied().unwrap_or(0);
-                        abundances.push(abundance);
-                        if abundance > 0 {
-                            contained_count += 1;
-                        }
-                    }
-                }
-                _ => unreachable!("k-mer width does not match abundance map"),
-            }
+    // Only hits have entries in the count map
+    let mut depths: Vec<CountDepth> = match (&target.kmers, counts) {
+        (TargetKmers::U64(set), AbundanceMap::U64(map)) => set
+            .iter()
+            .filter_map(|kmer| map.get(kmer).copied())
+            .collect(),
+        (TargetKmers::U128(set), AbundanceMap::U128(map)) => set
+            .iter()
+            .filter_map(|kmer| map.get(kmer).copied())
+            .collect(),
+        _ => unreachable!("k-mer width does not match abundance map"),
+    };
+    depths.sort_unstable();
+    let hits = depths.len();
+    let containment1 = containment(hits);
+    let median_nz_abundance = if hits == 0 {
+        0.0
+    } else {
+        (depths[(hits - 1) / 2] as f64 + depths[hits / 2] as f64) / 2.0
+    };
 
-            let containment1 = if target_kmers > 0 {
-                contained_count as f64 / target_kmers as f64
-            } else {
-                0.0
-            };
+    let (ani_est, patchiness) = if confidence {
+        let lambda = estimate_lambda(&depths, target_kmers, median_nz_abundance);
+        (
+            ani_estimate(containment1, kmer_length, lambda, target_kmers),
+            calculate_patchiness(&target.positioned_kmers, counts, 1),
+        )
+    } else {
+        (None, None)
+    };
 
-            // Ignore zero-abundance k-mers for median calc
-            let non_zero_abundances: Vec<CountDepth> =
-                abundances.iter().copied().filter(|&a| a > 0).collect();
+    let mut containment_at_threshold = HashMap::new();
+    let mut hits_at_threshold = HashMap::new();
+    for &threshold in abundance_thresholds {
+        let count = hits - depths.partition_point(|&d| usize::from(d) < threshold);
+        hits_at_threshold.insert(threshold, count);
+        containment_at_threshold.insert(threshold, containment(count));
+    }
 
-            // Calculate median w/o zeros
-            let mut sorted_abundances = non_zero_abundances;
-            sorted_abundances.sort_unstable();
-            let median_nz_abundance = if sorted_abundances.is_empty() {
-                0.0
-            } else if sorted_abundances.len().is_multiple_of(2) {
-                let mid = sorted_abundances.len() / 2;
-                (sorted_abundances[mid - 1] + sorted_abundances[mid]) as f64 / 2.0
-            } else {
-                sorted_abundances[sorted_abundances.len() / 2] as f64
-            };
-
-            // Abundance hist
-            let mut abundance_counts: HashMap<CountDepth, usize> = HashMap::new();
-            for abundance in &abundances {
-                *abundance_counts.entry(*abundance).or_insert(0) += 1;
-            }
-            let mut abundance_histogram: Vec<(CountDepth, usize)> =
-                abundance_counts.into_iter().collect();
-            abundance_histogram.sort_by_key(|(abundance, _)| *abundance);
-
-            let lambda = estimate_lambda(&abundance_histogram, target_kmers, median_nz_abundance);
-            let ani_est = ani_estimate(containment1, kmer_length, lambda, target_kmers);
-            let patchiness = if calculate_patchiness_metrics {
-                calculate_patchiness(&target.positioned_kmers, abundance_map, 1)
-            } else {
-                None
-            };
-
-            // Calculate containment at threshold
-            let mut containment_at_threshold = HashMap::new();
-            let mut hits_at_threshold = HashMap::new();
-            for &threshold in abundance_thresholds {
-                let count_at_threshold = abundances
-                    .iter()
-                    .filter(|&&a| a >= threshold as CountDepth)
-                    .count();
-
-                // Store the hit count
-                hits_at_threshold.insert(threshold, count_at_threshold);
-
-                let containment_value = if target_kmers > 0 {
-                    count_at_threshold as f64 / target_kmers as f64
-                } else {
-                    0.0
-                };
-                containment_at_threshold.insert(threshold, containment_value);
-            }
-
-            ContainmentResult {
-                target: target.name.clone(),
-                length: target.length,
-                target_kmers,
-                containment1_hits: contained_count,
-                containment1,
-                ani_est,
-                median_nz_abundance,
-                containment_at_threshold,
-                hits_at_threshold,
-                patchiness,
-            }
-        })
-        .collect()
+    ContainmentResult {
+        target: target.name.clone(),
+        length: target.length,
+        target_kmers,
+        containment1_hits: hits,
+        containment1,
+        ani_est,
+        median_nz_abundance,
+        containment_at_threshold,
+        hits_at_threshold,
+        patchiness,
+    }
 }
 
 impl SampleResults {
@@ -1725,13 +1662,13 @@ impl QuerySession {
         } = self.options;
         let (counts, stats) = count_stream(input, &union, k, s, limit_bp, on_batch)?;
         let summary = counted_summary("Sample", &stats, counts.len(), union.len());
-        let mut results = calculate_containment_statistics(
-            &self.targets,
-            &counts,
-            &self.thresholds,
-            k,
-            confidence,
-        );
+        let mut results: Vec<_> = self
+            .targets
+            .iter()
+            .map(|target| {
+                calculate_containment_statistics(target, &counts, &self.thresholds, k, confidence)
+            })
+            .collect();
         sort_results(&mut results, sort_order);
         self.samples.push(SampleResults::new(
             name.to_string(),
@@ -1781,6 +1718,34 @@ fn count_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coverage_uses_higher_tied_mode_and_adjacent_bin() {
+        let mut depths = [vec![1; 12], vec![2; 12], vec![3; 6]].concat();
+        assert_eq!(estimate_lambda(&depths, 50, 2.0), Some(1.5));
+        depths[24..].fill(4);
+        assert_eq!(estimate_lambda(&depths, 50, 2.0), None);
+    }
+
+    #[test]
+    fn saturated_depths_do_not_wrap() {
+        let target = TargetInfo {
+            name: "t".into(),
+            length: 100,
+            kmers: TargetKmers::U64(TargetValues::new(vec![1, 2, 3])),
+            positioned_kmers: PositionedKmers::Empty,
+        };
+        let max = CountDepth::MAX;
+        let mut counts = CountMap::default();
+        merge_counts([(1, max - 1), (2, max - 1), (1, 2)], &mut counts);
+        let counts = AbundanceMap::U64(counts);
+        let thresholds = normalize_abundance_thresholds(&[65_536, usize::MAX]);
+        assert_eq!(thresholds, [65_535]);
+        let result = calculate_containment_statistics(&target, &counts, &thresholds, 31, false);
+        assert_eq!(result.median_nz_abundance, 65_534.5);
+        assert_eq!(result.hits_at_threshold[&65_535], 1);
+        assert_eq!(result.ani_est, None);
+    }
 
     #[test]
     fn test_patchiness_positive_for_clustered_hits() {

@@ -2207,6 +2207,29 @@ fn median_abundance(target: &std::path::Path, input: Input, k: u8) -> f64 {
 }
 
 #[test]
+fn test_query_split_sample_matches_single_file() {
+    let dir = TempDir::new().unwrap();
+    let targets = dir.path().join("targets.fa");
+    let split = dir.path().join("split");
+    std::fs::create_dir(&split).unwrap();
+    let records = [("a", SEQ_A), ("b", SEQ_B), ("c", SEQ_A)];
+    write_records(&targets, &records);
+    write_records(&split.join("1.fa"), &records[..1]);
+    write_records(&split.join("2.fa"), &records[1..]);
+
+    for k in ["15", "41"] {
+        let run = |sample: &std::path::Path, threads: &str| {
+            let mut cmd = sample_command("query", &targets);
+            cmd.args(["-i", "-k", k, "--all-kmers", "-a", "2,3", "--confidence"])
+                .args(["-n", "s", "-t", threads])
+                .arg(sample);
+            successful_tsv(cmd.output().unwrap())
+        };
+        assert_eq!(run(&targets, "1"), run(&split, "4"));
+    }
+}
+
+#[test]
 fn test_query_counts_each_kmer_once_per_pair() {
     let dir = TempDir::new().unwrap();
     let target = dir.path().join("t.fa");

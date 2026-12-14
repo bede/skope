@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Faster `query` on large target sets. Skope reuses sample counts, computes per-target statistics in parallel on native builds and skips ANI estimation unless you specify `--confidence`.
 - `--dump-syncmers` is now `--dump-kmers`.
 - Faster `--limit` checks once per batch. Limits are approximate.
 - Commands that write indexes detect uncaptured stdout and refuse to write rather than clobber the current shell.
@@ -27,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Abundance thresholds are now capped at 65,535, matching the depth counters. Medians remain accurate at high depths.
 - Fixed integer overflow for base counts under wasm32 caused by using usize (now uses u64).
 - Sound handling of rare (and horrid) Windows line endings in fastx input ([#101](https://github.com/bede/deacon/issues/101)). Previously `\r` was treated as an ambiguous base and would break syncmer selection in wrapped multiline fastx. Fixed via paraseq 0.6.0.
 - `--fraction` selected different *k*-mers on 32-bit targets, where rapidhash approximates its multiply. Selection on 64-bit targets is unchanged.

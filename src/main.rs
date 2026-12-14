@@ -379,7 +379,7 @@ enum Commands {
         )]
         fraction: f64,
 
-        /// Comma-separated additional abundance thresholds for containment estimation
+        /// Comma-separated additional abundance thresholds, capped at 65,535
         #[arg(
             short = 'a',
             long = "abundance-thresholds",

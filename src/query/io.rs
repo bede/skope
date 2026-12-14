@@ -291,6 +291,20 @@ fn process_seqs_input(
     Ok((abundance_map, stats.total_seqs, stats.total_bp))
 }
 
+impl AbundanceMap {
+    /// Keep the larger map and move the first file's counts without rehashing
+    fn merge(&mut self, mut other: Self) {
+        if other.len() > self.len() {
+            std::mem::swap(self, &mut other);
+        }
+        match (self, other) {
+            (Self::U64(counts), Self::U64(new)) => merge_counts(new, counts),
+            (Self::U128(counts), Self::U128(new)) => merge_counts(new, counts),
+            _ => unreachable!("k-mer widths must match"),
+        }
+    }
+}
+
 /// Process a single sample's sequences and calculate statistics
 fn process_sample(
     sample: &[Input],
@@ -303,13 +317,13 @@ fn process_sample(
     // Silence per-sample progress for >1 sample
     let quiet_sample = config.quiet || config.sample_inputs.len() > 1;
 
-    let mut combined_abundance_map = AbundanceMap::new(config.kmer_length);
+    let mut counts = AbundanceMap::new(config.kmer_length);
     let mut total_seqs = 0u64;
     let mut total_bp = 0u64;
 
     // Process each file and accumulate results
     for input in sample {
-        let (file_abundance_map, file_seqs, file_bp) = process_seqs_input(
+        let (file_counts, file_seqs, file_bp) = process_seqs_input(
             input,
             Arc::clone(&targets_kmers),
             config.kmer_length,
@@ -321,17 +335,7 @@ fn process_sample(
             "Sample",
         )?;
 
-        // Merge abundance maps
-        match (&mut combined_abundance_map, file_abundance_map) {
-            (AbundanceMap::U64(combined), AbundanceMap::U64(new)) => {
-                merge_counts(new, combined);
-            }
-            (AbundanceMap::U128(combined), AbundanceMap::U128(new)) => {
-                merge_counts(new, combined);
-            }
-            _ => panic!("Mismatch between AbundanceMap types"),
-        }
-
+        counts.merge(file_counts);
         total_seqs += file_seqs;
         total_bp += file_bp;
 
@@ -343,16 +347,18 @@ fn process_sample(
         }
     }
 
-    let abundance_map = combined_abundance_map;
-
-    // Calculate containment statistics for this sample
-    let mut containment_results = calculate_containment_statistics(
-        targets,
-        &abundance_map,
-        abundance_thresholds,
-        config.kmer_length,
-        config.confidence,
-    );
+    let mut containment_results: Vec<_> = targets
+        .par_iter()
+        .map(|target| {
+            calculate_containment_statistics(
+                target,
+                &counts,
+                abundance_thresholds,
+                config.kmer_length,
+                config.confidence,
+            )
+        })
+        .collect();
     sort_results(&mut containment_results, config.sort_order);
 
     Ok(SampleResults::new(
