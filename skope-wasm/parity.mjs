@@ -106,7 +106,6 @@ function cli({ targets: t, index, background = [], samples, options = {} }) {
 function cliIndex({ targets: t, background = [], options = {} }) {
   const out = join(tmp, "cli.sk");
   const args = ["index", "build-query", "-q", "-t", "1", "-o", out, ...flags(options)];
-  if (options.confidence) args.push("-p");
   for (const path of background) args.push("-b", path);
   run([...args, t]);
   return out;

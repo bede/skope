@@ -715,7 +715,7 @@ pub fn run_query(config: &ContainmentConfig) -> Result<()> {
     );
 
     // Load a prebuilt query index else extract targets from sequence files
-    let need_positions = config.dump_kmers_path.is_some() || config.confidence;
+    let need_positions = config.dump_kmers_path.is_some();
     let mut targets = if let TargetSource::Index(path) = &source {
         let index = load_query_index(path)?;
         index.require_positions(need_positions)?;

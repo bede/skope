@@ -94,7 +94,7 @@ Options:
   -k, --kmer <K>                        K-mer length (1-61, default 31), read from a prebuilt index
   -s, --smer <S>                        S-mer length (odd, s < k, default 9), read from a prebuilt index
   -i, --individual                      Treat each record as a separate target (default: merge records into one target)
-  -c, --confidence                      Report confidence intervals, ANI estimates, and patchiness columns
+  -c, --confidence                      Report confidence intervals and ANI estimates
   -d, --discriminatory                  Consider only k-mers unique to each target
       --all-kmers                       Evaluate all k-mers, bypassing syncmer selection (alias for s=0)
       --complexity <FLOAT>              Discard target k-mers below this kdust complexity [0, 1] (0 = retain all) [default: 0]
@@ -122,7 +122,7 @@ Options:
 
 ## Confidence
 
-Passing `--confidence` (`-c`) to `skope query` adds output columns for confidence, estimated ANI, and coverage 'patchiness'.
+Passing `--confidence` (`-c`) to `skope query` adds output columns for confidence intervals and estimated ANI.
 
 ```bash
 skope query --confidence refs.fa sample.fq

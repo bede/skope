@@ -15,31 +15,6 @@ pub fn wilson_interval(successes: usize, n: usize, z: f64) -> (f64, f64) {
     ((center - margin).max(0.0), (center + margin).min(1.0))
 }
 
-/// Standard normal survival function, P(Z >= x)
-pub fn normal_survival(x: f64) -> f64 {
-    (1.0 - normal_cdf(x)).clamp(0.0, 1.0)
-}
-
-fn normal_cdf(x: f64) -> f64 {
-    0.5 * (1.0 + erf(x / std::f64::consts::SQRT_2))
-}
-
-fn erf(x: f64) -> f64 {
-    // Abramowitz and Stegun 7.1.26 approximation
-    const A1: f64 = 0.254_829_592;
-    const A2: f64 = -0.284_496_736;
-    const A3: f64 = 1.421_413_741;
-    const A4: f64 = -1.453_152_027;
-    const A5: f64 = 1.061_405_429;
-    const P: f64 = 0.327_591_1;
-
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let x = x.abs();
-    let t = 1.0 / (1.0 + P * x);
-    let y = 1.0 - (((((A5 * t + A4) * t) + A3) * t + A2) * t + A1) * t * (-x * x).exp();
-    sign * y
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,11 +63,5 @@ mod tests {
         let (lo_small, hi_small) = wilson_interval(9, 10, WILSON_Z_95);
         let (lo_large, hi_large) = wilson_interval(900, 1000, WILSON_Z_95);
         assert!(hi_small - lo_small > hi_large - lo_large);
-    }
-
-    #[test]
-    fn test_normal_survival_reference_values() {
-        approx(normal_survival(0.0), 0.5);
-        approx(normal_survival(1.959_963_984_540_054), 0.025);
     }
 }

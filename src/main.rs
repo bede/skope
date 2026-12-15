@@ -288,7 +288,7 @@ enum IndexCommands {
         #[arg(short = 'i', long = "individual", default_value_t = false)]
         individual: bool,
 
-        /// Store k-mer positions (needed for --confidence/--dump-kmers at query time)
+        /// Store k-mer positions (needed for --dump-kmers at query time)
         #[arg(short = 'p', long = "positions", default_value_t = false)]
         positions: bool,
 
@@ -350,7 +350,7 @@ enum Commands {
         #[arg(short = 'i', long = "individual", default_value_t = false)]
         individual: bool,
 
-        /// Report confidence intervals, ANI estimates, and patchiness columns
+        /// Report confidence intervals and ANI estimates
         #[arg(short = 'c', long = "confidence", default_value_t = false)]
         confidence: bool,
 

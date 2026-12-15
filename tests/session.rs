@@ -70,7 +70,7 @@ fn cli_build_query(targets: &Path, background: &[PathBuf], options: &QueryOption
         kmer_length: options.kmer_length,
         smer_length: options.smer_length,
         individual: options.individual,
-        positions: options.confidence,
+        positions: false,
         threads: 4,
         output_path: Some(out.path().to_path_buf()),
         quiet: true,

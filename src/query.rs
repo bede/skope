@@ -1,6 +1,6 @@
 use crate::kmers::{FracMinHash, Kdust, KmerVec, Kmers};
 use crate::shards::{SHARDS, shard};
-use crate::stats::{WILSON_Z_95, normal_survival, wilson_interval};
+use crate::stats::{WILSON_Z_95, wilson_interval};
 use crate::{
     DEFAULT_KMER_LENGTH, DEFAULT_SMER_LENGTH, INDEX_MAGIC, IndexKind, Input, ProcessingStats,
     RapidHashMap, RapidHashSet, SeqProcessor, check_index_complexity, format_bp, process_stream,
@@ -8,7 +8,6 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
-use std::collections::HashMap;
 use std::hash::Hash;
 use std::io::{BufRead, Read, Write};
 use std::sync::Arc;
@@ -262,12 +261,6 @@ struct TargetInfo {
     positioned_kmers: PositionedKmers,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct PatchinessResult {
-    z: f64,
-    p: f64,
-}
-
 #[derive(Debug)]
 struct ContainmentResult {
     target: String,
@@ -277,9 +270,7 @@ struct ContainmentResult {
     containment1: f64,
     ani_est: Option<f64>,
     median_nz_abundance: f64,
-    containment_at_threshold: HashMap<usize, f64>, // threshold -> containment
-    hits_at_threshold: HashMap<usize, usize>,      // threshold -> hit count
-    patchiness: Option<PatchinessResult>,
+    hits_at_threshold: Vec<usize>, // aligned with thresholds
 }
 
 #[derive(Debug)]
@@ -289,7 +280,7 @@ struct TotalStats {
     total_containment1: f64,
     total_seqs_processed: u64,
     total_bp_processed: u64,
-    total_hits_at_threshold: HashMap<usize, usize>,
+    total_hits_at_threshold: Vec<usize>,
 }
 
 /// Results for a single sample in multi-sample mode
@@ -583,9 +574,6 @@ const MAX_MEDIAN_DEPTH_FOR_ANI_ADJUSTMENT: f64 = 2.0;
 // Gates for displaying an ANI estimate: minimum target k-mers and minimum ANI
 const MIN_TARGET_KMERS_FOR_ANI_DISPLAY: usize = 50;
 const MIN_ANI_FOR_DISPLAY: f64 = 0.90;
-const MIN_TARGET_KMERS_FOR_PATCHINESS: usize = 50;
-const MIN_HITS_FOR_PATCHINESS: usize = 10;
-const MIN_MISSES_FOR_PATCHINESS: usize = 10;
 
 /// Estimate coverage from sorted nonzero depths
 fn estimate_lambda(
@@ -612,34 +600,6 @@ fn estimate_lambda(
     Some(next_count as f64 / mode.len() as f64 * next as f64)
 }
 
-fn poisson_tail_at_least(lambda: f64, threshold: usize) -> Option<f64> {
-    if !lambda.is_finite() || lambda <= 0.0 || threshold == 0 {
-        return None;
-    }
-
-    if threshold == 1 {
-        return Some(1.0 - (-lambda).exp());
-    }
-
-    let mut term = (-lambda).exp();
-    let mut cdf = term;
-    for k in 1..threshold {
-        term *= lambda / k as f64;
-        cdf += term;
-    }
-
-    let tail = 1.0 - cdf;
-    tail.is_finite().then_some(tail.clamp(0.0, 1.0))
-}
-
-fn coverage_adjusted_kmer_identity(containment: f64, lambda: f64, threshold: usize) -> Option<f64> {
-    let detection_probability = poisson_tail_at_least(lambda, threshold)?;
-    if detection_probability <= 0.0 {
-        return None;
-    }
-    Some((containment / detection_probability).clamp(0.0, 1.0))
-}
-
 fn ani_estimate(
     containment: f64,
     kmer_length: u8,
@@ -651,9 +611,10 @@ fn ani_estimate(
         return None;
     }
 
+    // Correct for k-mers unseen at Poisson coverage lambda, detected with P = 1 - e^-lambda
     let kmer_identity = lambda
-        .and_then(|lambda| coverage_adjusted_kmer_identity(containment, lambda, 1))
-        .unwrap_or_else(|| containment.clamp(0.0, 1.0));
+        .map_or(containment, |lambda| containment / (1.0 - (-lambda).exp()))
+        .min(1.0);
 
     let ani = kmer_identity.powf(1.0 / kmer_length as f64);
 
@@ -661,78 +622,12 @@ fn ani_estimate(
     (ani >= MIN_ANI_FOR_DISPLAY).then_some(ani)
 }
 
-fn calculate_patchiness_from_labels(labels: &[bool]) -> Option<PatchinessResult> {
-    let n = labels.len();
-    if n < MIN_TARGET_KMERS_FOR_PATCHINESS {
-        return None;
-    }
-
-    let hits = labels.iter().filter(|&&hit| hit).count();
-    let misses = n - hits;
-    if hits < MIN_HITS_FOR_PATCHINESS || misses < MIN_MISSES_FOR_PATCHINESS {
-        return None;
-    }
-
-    let runs = labels
-        .windows(2)
-        .filter(|window| window[0] != window[1])
-        .count()
-        + 1;
-
-    let n = n as f64;
-    let hits = hits as f64;
-    let misses = misses as f64;
-    let expected = 1.0 + (2.0 * hits * misses) / n;
-    let variance = (2.0 * hits * misses * (2.0 * hits * misses - n)) / (n * n * (n - 1.0));
-
-    if !variance.is_finite() || variance <= 0.0 {
-        return None;
-    }
-
-    let runs_z = (runs as f64 - expected) / variance.sqrt();
-    let patchiness_z = -runs_z;
-    Some(PatchinessResult {
-        z: patchiness_z,
-        p: normal_survival(patchiness_z),
-    })
-}
-
-fn patchiness_for_kmers<K: Copy + Eq + Hash + Into<u128>>(
-    positioned_kmers: &[(K, usize)],
-    abundances: &CountMap<K>,
-    threshold: CountDepth,
-) -> Option<PatchinessResult> {
-    let mut occurrence_counts = RapidHashMap::<K, usize>::default();
-    for &(kmer, _) in positioned_kmers {
-        *occurrence_counts.entry(kmer).or_insert(0) += 1;
-    }
-
-    let labels: Vec<bool> = positioned_kmers
-        .iter()
-        .filter(|(kmer, _)| occurrence_counts.get(kmer).is_some_and(|&count| count == 1))
-        .map(|(kmer, _)| abundances.get(kmer).copied().unwrap_or(0) >= threshold)
-        .collect();
-
-    calculate_patchiness_from_labels(&labels)
-}
-
-fn calculate_patchiness(
-    positioned_kmers: &PositionedKmers,
-    abundance_map: &AbundanceMap,
-    threshold: CountDepth,
-) -> Option<PatchinessResult> {
-    if threshold == 0 {
-        return None;
-    }
-    match (positioned_kmers, abundance_map) {
-        (PositionedKmers::U64(positioned), AbundanceMap::U64(map)) => {
-            patchiness_for_kmers(positioned, map, threshold)
-        }
-        (PositionedKmers::U128(positioned), AbundanceMap::U128(map)) => {
-            patchiness_for_kmers(positioned, map, threshold)
-        }
-        (PositionedKmers::Empty, _) => None,
-        _ => panic!("Mismatch between PositionedKmers and AbundanceMap types"),
+/// Hits as a fraction of target k-mers, 0 for an empty target
+fn fraction(hits: usize, target_kmers: usize) -> f64 {
+    if target_kmers == 0 {
+        0.0
+    } else {
+        hits as f64 / target_kmers as f64
     }
 }
 
@@ -744,13 +639,6 @@ fn calculate_containment_statistics(
     confidence: bool,
 ) -> ContainmentResult {
     let target_kmers = target.kmers.len();
-    let containment = |hits: usize| {
-        if target_kmers == 0 {
-            0.0
-        } else {
-            hits as f64 / target_kmers as f64
-        }
-    };
 
     // Only hits have entries in the count map
     let mut depths: Vec<CountDepth> = match (&target.kmers, counts) {
@@ -766,30 +654,24 @@ fn calculate_containment_statistics(
     };
     depths.sort_unstable();
     let hits = depths.len();
-    let containment1 = containment(hits);
+    let containment1 = fraction(hits, target_kmers);
     let median_nz_abundance = if hits == 0 {
         0.0
     } else {
         (depths[(hits - 1) / 2] as f64 + depths[hits / 2] as f64) / 2.0
     };
 
-    let (ani_est, patchiness) = if confidence {
+    let ani_est = if confidence {
         let lambda = estimate_lambda(&depths, target_kmers, median_nz_abundance);
-        (
-            ani_estimate(containment1, kmer_length, lambda, target_kmers),
-            calculate_patchiness(&target.positioned_kmers, counts, 1),
-        )
+        ani_estimate(containment1, kmer_length, lambda, target_kmers)
     } else {
-        (None, None)
+        None
     };
 
-    let mut containment_at_threshold = HashMap::new();
-    let mut hits_at_threshold = HashMap::new();
-    for &threshold in abundance_thresholds {
-        let count = hits - depths.partition_point(|&d| usize::from(d) < threshold);
-        hits_at_threshold.insert(threshold, count);
-        containment_at_threshold.insert(threshold, containment(count));
-    }
+    let hits_at_threshold = abundance_thresholds
+        .iter()
+        .map(|&threshold| hits - depths.partition_point(|&d| usize::from(d) < threshold))
+        .collect();
 
     ContainmentResult {
         target: target.name.clone(),
@@ -799,9 +681,7 @@ fn calculate_containment_statistics(
         containment1,
         ani_est,
         median_nz_abundance,
-        containment_at_threshold,
         hits_at_threshold,
-        patchiness,
     }
 }
 
@@ -816,22 +696,11 @@ impl SampleResults {
     ) -> Self {
         let target_kmers: usize = targets.iter().map(|r| r.target_kmers).sum();
         let total_containment1_hits: usize = targets.iter().map(|r| r.containment1_hits).sum();
-        let total_containment1 = if target_kmers > 0 {
-            total_containment1_hits as f64 / target_kmers as f64
-        } else {
-            0.0
-        };
+        let total_containment1 = fraction(total_containment1_hits, target_kmers);
 
         // Sum integer hits to avoid float truncation
-        let total_hits_at_threshold = abundance_thresholds
-            .iter()
-            .map(|&threshold| {
-                let hits = targets
-                    .iter()
-                    .map(|r| r.hits_at_threshold[&threshold])
-                    .sum();
-                (threshold, hits)
-            })
+        let total_hits_at_threshold = (0..abundance_thresholds.len())
+            .map(|i| targets.iter().map(|r| r.hits_at_threshold[i]).sum())
             .collect();
 
         Self {
@@ -1008,7 +877,7 @@ impl QueryIndex {
     fn require_positions(&self, needed: bool) -> Result<()> {
         if needed && self.flags & QUERY_INDEX_FLAG_POSITIONS == 0 {
             return Err(anyhow::anyhow!(
-                "Query index built without --positions; cannot use --confidence or --dump-kmers"
+                "Query index built without --positions; cannot use --dump-kmers"
             ));
         }
         Ok(())
@@ -1260,25 +1129,6 @@ fn format_ani_est(value: Option<f64>) -> String {
         .unwrap_or_else(|| "-".to_string())
 }
 
-fn format_patchiness(value: Option<PatchinessResult>) -> String {
-    const PATCHINESS_P_THRESHOLD: f64 = 0.05;
-    const MIN_DISPLAY_P: f64 = 1.0e-16;
-
-    let Some(value) = value else {
-        return "-".to_string();
-    };
-
-    if value.z <= 0.0 || value.p > PATCHINESS_P_THRESHOLD {
-        return "-".to_string();
-    }
-
-    if value.p < MIN_DISPLAY_P {
-        format!("{:.1}|<{:.0e}", value.z, MIN_DISPLAY_P)
-    } else {
-        format!("{:.1}|{:.0e}", value.z, value.p)
-    }
-}
-
 fn output_tsv(
     writer: &mut dyn Write,
     samples: &[SampleResults],
@@ -1290,7 +1140,6 @@ fn output_tsv(
     let mut header = "target\tsample\tcontainment1\tcontainment1_hits".to_string();
     if confidence {
         header.push_str("\tcontainment1_ci");
-        header.push_str("\tpatchiness");
         header.push_str("\tani_est");
     }
     for threshold in thresholds {
@@ -1321,20 +1170,15 @@ fn output_tsv(
                     "\t{}",
                     format_containment_ci(result.containment1_hits, result.target_kmers)
                 ));
-                row.push_str(&format!("\t{}", format_patchiness(result.patchiness)));
                 row.push_str(&format!("\t{}", format_ani_est(result.ani_est)));
             }
-            for threshold in thresholds {
-                let containment = result
-                    .containment_at_threshold
-                    .get(threshold)
-                    .unwrap_or(&0.0);
-                let hits = result.hits_at_threshold.get(threshold).unwrap_or(&0);
+            for &hits in &result.hits_at_threshold {
+                let containment = fraction(hits, result.target_kmers);
                 row.push_str(&format!("\t{:.3}\t{}", containment, hits));
                 if confidence {
                     row.push_str(&format!(
                         "\t{}",
-                        format_containment_ci(*hits, result.target_kmers)
+                        format_containment_ci(hits, result.target_kmers)
                     ));
                 }
             }
@@ -1367,16 +1211,10 @@ fn output_tsv(
                     )
                 ));
                 total_row.push_str("\t-");
-                total_row.push_str("\t-");
             }
-            for threshold in thresholds {
+            for &hits in &sample.total_stats.total_hits_at_threshold {
                 let target_kmers = sample.total_stats.target_kmers;
-                let hits = sample.total_stats.total_hits_at_threshold[threshold];
-                let containment = if target_kmers > 0 {
-                    hits as f64 / target_kmers as f64
-                } else {
-                    0.0
-                };
+                let containment = fraction(hits, target_kmers);
                 total_row.push_str(&format!("\t{:.3}\t{}", containment, hits));
                 if confidence {
                     total_row.push_str(&format!(
@@ -1493,7 +1331,6 @@ impl QuerySession {
         let QueryOptions {
             kmer_length: k,
             smer_length: s,
-            confidence,
             ..
         } = self.options;
         let mut processor = TargetsProcessor::new(
@@ -1501,12 +1338,9 @@ impl QuerySession {
             s,
             FracMinHash::from_fraction(self.options.fraction),
             Kdust::from_threshold(self.options.complexity, k),
-            confidence,
+            false,
         );
         process_stream(Input::File(stream), &mut processor, None, on_batch)?;
-        if confidence {
-            self.flags |= QUERY_INDEX_FLAG_POSITIONS;
-        }
         let targets = std::mem::take(&mut *processor.targets.lock());
         self.groups.push((name.to_string(), targets));
         Ok(())
@@ -1521,7 +1355,6 @@ impl QuerySession {
         let index = read_query_index(std::io::Cursor::new(bytes), bytes.len() as u64)?;
         check_index_fraction(self.options.fraction, index.fraction)?;
         check_index_complexity(self.options.complexity, index.complexity)?;
-        index.require_positions(self.options.confidence)?;
         self.options.kmer_length = index.kmer_length;
         self.options.smer_length = index.smer_length;
         self.options.fraction = index.fraction;
@@ -1748,70 +1581,7 @@ mod tests {
         assert_eq!(thresholds, [65_535]);
         let result = calculate_containment_statistics(&target, &counts, &thresholds, 31, false);
         assert_eq!(result.median_nz_abundance, 65_534.5);
-        assert_eq!(result.hits_at_threshold[&65_535], 1);
+        assert_eq!(result.hits_at_threshold, [1]);
         assert_eq!(result.ani_est, None);
-    }
-
-    #[test]
-    fn patchiness_excludes_all_positions_of_repeated_kmers() {
-        let key = |i: usize| (i as u128) << 64;
-        let mut counts = CountMap::default();
-        for i in 0..25 {
-            counts.hit(key(i));
-        }
-        let mut positions: Vec<_> = (0..50).map(|i| (key(i), i)).collect();
-        let expected = patchiness_for_kmers(&positions, &counts, 1).unwrap();
-        positions.extend([(key(50), 50), (key(50), 51)]);
-        let actual = patchiness_for_kmers(&positions, &counts, 1).unwrap();
-        assert_eq!(actual.z, expected.z);
-    }
-
-    #[test]
-    fn test_patchiness_positive_for_clustered_hits() {
-        let labels: Vec<bool> = (0..100).map(|idx| idx < 50).collect();
-        let patchiness = calculate_patchiness_from_labels(&labels).unwrap();
-
-        assert!(patchiness.z > 0.0);
-        assert!(patchiness.p < 0.001);
-    }
-
-    #[test]
-    fn test_patchiness_negative_for_alternating_hits() {
-        let labels: Vec<bool> = (0..100).map(|idx| idx % 2 == 0).collect();
-        let patchiness = calculate_patchiness_from_labels(&labels).unwrap();
-
-        assert!(patchiness.z < 0.0);
-        assert!(patchiness.p > 0.999);
-    }
-
-    #[test]
-    fn test_patchiness_skips_degenerate_counts() {
-        let labels: Vec<bool> = (0..100).map(|idx| idx < 5).collect();
-
-        assert!(calculate_patchiness_from_labels(&labels).is_none());
-    }
-
-    #[test]
-    fn test_format_patchiness_is_warning_only() {
-        assert_eq!(
-            format_patchiness(Some(PatchinessResult { z: -1.0, p: 0.9 })),
-            "-"
-        );
-        assert_eq!(
-            format_patchiness(Some(PatchinessResult { z: 1.0, p: 0.2 })),
-            "-"
-        );
-        assert_eq!(
-            format_patchiness(Some(PatchinessResult { z: 3.0, p: 0.001 })),
-            "3.0|1e-3"
-        );
-    }
-
-    #[test]
-    fn test_format_patchiness_uses_p_floor() {
-        assert_eq!(
-            format_patchiness(Some(PatchinessResult { z: 9.0, p: 0.0 })),
-            "9.0|<1e-16"
-        );
     }
 }

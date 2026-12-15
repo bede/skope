@@ -180,7 +180,7 @@ fn test_multisample_tsv_structure() {
 }
 
 #[test]
-fn test_confidence_outputs_ani_and_patchiness_columns() {
+fn test_confidence_outputs_ani_column() {
     let temp_output = NamedTempFile::new().unwrap();
 
     let config = ContainmentConfig {
@@ -215,10 +215,6 @@ fn test_confidence_outputs_ani_and_patchiness_columns() {
         .iter()
         .position(|&col| col == "ani_est")
         .expect("ani_est column not found");
-    let patchiness_idx = header_cols
-        .iter()
-        .position(|&col| col == "patchiness")
-        .expect("patchiness column not found");
 
     let first_target = lines
         .iter()
@@ -231,9 +227,6 @@ fn test_confidence_outputs_ani_and_patchiness_columns() {
         ani_est == "-" || (0.0..=1.0).contains(&ani_est.parse::<f64>().unwrap()),
         "unexpected ani_est value: {ani_est}"
     );
-
-    let patchiness = first_target.split('\t').nth(patchiness_idx).unwrap();
-    assert!(patchiness == "-" || patchiness.contains('|'));
 }
 
 #[test]
@@ -1189,7 +1182,7 @@ fn test_query_index_positions_required_only_when_consumed() {
     build(positioned_index.clone(), true);
     build(plain_index.clone(), false);
 
-    let query = |targets_path: PathBuf, output_path: PathBuf| {
+    let query = |targets_path: PathBuf, output_path: PathBuf, dump: bool| {
         skope::run_query(&ContainmentConfig {
             targets_path,
             background_paths: vec![],
@@ -1206,15 +1199,16 @@ fn test_query_index_positions_required_only_when_consumed() {
             individual: false,
             limit_bp: None,
             sort_order: SortOrder::Original,
-            dump_kmers_path: None,
+            dump_kmers_path: dump.then(|| dir.path().join("dump.tsv")),
             no_total: true,
             confidence: true,
             fraction: 1.0,
         })
     };
 
-    assert!(query(positioned_index, dir.path().join("positioned.tsv")).is_ok());
-    let error = query(plain_index, dir.path().join("plain.tsv")).unwrap_err();
+    assert!(query(positioned_index, dir.path().join("positioned.tsv"), true).is_ok());
+    assert!(query(plain_index.clone(), dir.path().join("plain.tsv"), false).is_ok());
+    let error = query(plain_index, dir.path().join("plain.tsv"), true).unwrap_err();
     assert!(error.to_string().contains("built without --positions"));
 }
 
