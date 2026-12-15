@@ -299,11 +299,11 @@ fn process_seqs_input(
     } else {
         CountStaging::U128(Staging::new())
     };
-    let processor = CountProcessor {
-        kmers: Kmers::new(kmer_length, smer_length),
-        targets: targets_kmers,
-        counts: counts.clone(),
-    };
+    let processor = CountProcessor::new(
+        Kmers::new(kmer_length, smer_length),
+        targets_kmers,
+        counts.clone(),
+    );
     let progress = Progress::new(label, quiet, limit_bp)?;
     let stats = process_input(input, processor, progress, threads)?;
     let abundance_map = counts.into_counts();

@@ -513,29 +513,100 @@ impl AbundanceMap {
     }
 }
 
+/// Bases pooled per k-mer extraction, whose fixed cost per call dominates short reads
+const POOL_BP: usize = 1 << 16;
+
 #[derive(Clone)]
 struct CountProcessor<S, L> {
     kmers: Kmers,
     targets: Arc<KmerSet>,
     counts: Counts<S, L>,
+    // Records joined by N, which no k-mer spans
+    pooled: Vec<u8>,
+    // End of each pair in `pooled`, empty for unpaired records
+    ends: Vec<usize>,
+    positions: Vec<usize>,
+}
+
+impl<S: CountHits<u64>, L: CountHits<u128>> CountProcessor<S, L> {
+    fn new(kmers: Kmers, targets: Arc<KmerSet>, counts: Counts<S, L>) -> Self {
+        Self {
+            kmers,
+            targets,
+            counts,
+            pooled: Vec::new(),
+            ends: Vec::new(),
+            positions: Vec::new(),
+        }
+    }
+
+    /// Count a sequence holding the pairs that end at `ends`, or unpaired records
+    fn count(&mut self, seq: &[u8]) {
+        let Self {
+            kmers,
+            targets,
+            counts,
+            ends,
+            positions,
+            ..
+        } = self;
+        let kmers = if ends.is_empty() {
+            kmers.fill(seq)
+        } else {
+            kmers.fill_with_positions(seq, positions)
+        };
+        match (kmers, &**targets, counts) {
+            (KmerVec::U64(kmers), KmerSet::U64(targets), Counts::U64(counts)) => {
+                count_target_kmers(kmers, positions, ends, targets, counts)
+            }
+            (KmerVec::U128(kmers), KmerSet::U128(targets), Counts::U128(counts)) => {
+                count_target_kmers(kmers, positions, ends, targets, counts)
+            }
+            _ => unreachable!("k-mer width does not match targets"),
+        }
+        ends.clear();
+    }
+
+    fn count_pooled(&mut self) {
+        let mut pooled = std::mem::take(&mut self.pooled);
+        self.count(&pooled);
+        pooled.clear();
+        self.pooled = pooled;
+    }
 }
 
 impl<S: CountHits<u64>, L: CountHits<u128>> SeqProcessor for CountProcessor<S, L> {
     fn process(&mut self, _id: &[u8], seqs: &[&[u8]]) -> paraseq::Result<()> {
-        let distinct = seqs.len() > 1;
-        match (self.kmers.pool(seqs), &*self.targets, &mut self.counts) {
-            (KmerVec::U64(kmers), KmerSet::U64(targets), Counts::U64(counts)) => {
-                count_target_kmers(kmers, targets, counts, distinct)
-            }
-            (KmerVec::U128(kmers), KmerSet::U128(targets), Counts::U128(counts)) => {
-                count_target_kmers(kmers, targets, counts, distinct)
-            }
-            _ => unreachable!("k-mer width does not match targets"),
+        let paired = seqs.len() > 1;
+        // Long records gain nothing from pooling
+        let long = !paired && seqs[0].len() >= POOL_BP;
+        if long || paired == self.ends.is_empty() {
+            self.count_pooled();
+        }
+        if long {
+            self.count(seqs[0]);
+            return Ok(());
+        }
+        for seq in seqs {
+            self.pooled.extend_from_slice(seq);
+            self.pooled.push(b'N');
+        }
+        if paired {
+            self.ends.push(self.pooled.len());
+        }
+        if self.pooled.len() >= POOL_BP {
+            self.count_pooled();
         }
         Ok(())
     }
 
+    fn flush(&mut self) -> paraseq::Result<()> {
+        self.count_pooled();
+        Ok(())
+    }
+
     fn finish(&mut self) -> paraseq::Result<()> {
+        self.count_pooled();
         match &mut self.counts {
             Counts::U64(counts) => counts.finish(),
             Counts::U128(counts) => counts.finish(),
@@ -544,26 +615,36 @@ impl<S: CountHits<u64>, L: CountHits<u128>> SeqProcessor for CountProcessor<S, L
     }
 }
 
-/// Count occurrences, or distinct hits for pooled mates
+/// Count occurrences, or distinct hits within each pair ending at `ends`
 fn count_target_kmers<K: Copy + Ord + Hash + Into<u128>>(
-    kmers: &mut Vec<K>,
+    kmers: &[K],
+    positions: &[usize],
+    ends: &[usize],
     targets: &Sharded<RapidHashSet<K>>,
     counts: &mut impl CountHits<K>,
-    distinct: bool,
 ) {
-    if distinct {
-        kmers.retain(|kmer| targets.contains(kmer));
-        kmers.sort_unstable();
-        kmers.dedup();
-        for &key in kmers.iter() {
-            counts.hit(key);
-        }
-    } else {
-        for &key in kmers.iter() {
+    if ends.is_empty() {
+        for &key in kmers {
             if targets.contains(&key) {
                 counts.hit(key);
             }
         }
+        return;
+    }
+    let mut pair = 0;
+    let mut hits = Vec::new();
+    for (&key, &pos) in kmers.iter().zip(positions) {
+        if targets.contains(&key) {
+            while pos >= ends[pair] {
+                pair += 1;
+            }
+            hits.push((pair, key));
+        }
+    }
+    hits.sort_unstable();
+    hits.dedup();
+    for (_, key) in hits {
+        counts.hit(key);
     }
 }
 
@@ -1515,11 +1596,11 @@ fn count_stream(
     limit_bp: Option<u64>,
     on_batch: impl FnMut(&ProcessingStats),
 ) -> Result<(AbundanceMap, ProcessingStats)> {
-    let mut processor = CountProcessor {
-        kmers: Kmers::new(kmer_length, smer_length),
-        targets: Arc::clone(union),
-        counts: AbundanceMap::new(kmer_length),
-    };
+    let mut processor = CountProcessor::new(
+        Kmers::new(kmer_length, smer_length),
+        Arc::clone(union),
+        AbundanceMap::new(kmer_length),
+    );
     let stats = process_stream(input, &mut processor, limit_bp, on_batch)?;
     Ok((processor.counts, stats))
 }
@@ -1527,6 +1608,82 @@ fn count_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pooled_counts_match_per_record_counts() {
+        let mut state = 1u64;
+        let mut seq = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    b"ACGTACGTACGTACGN"[(state >> 60) as usize]
+                })
+                .collect()
+        };
+        // Shorter than k, read sized, and past POOL_BP
+        let mut records: Vec<Vec<u8>> = [0, 20, 150, 151, 3000, 70_000, 150, 31, 9000]
+            .iter()
+            .cycle()
+            .take(60)
+            .map(|&len| seq(len))
+            .collect();
+        records.extend(records.clone());
+        for (k, s) in [(31, 9), (41, 15), (31, 0)] {
+            let mut kmers = Kmers::new(k, s);
+            let mut targets = KmerSet::new(k);
+            // Joined neighbours give targets that span record boundaries
+            for record in records.windows(2).step_by(3).map(|pair| pair.join(&b'A')) {
+                match (kmers.fill(&record), &mut targets) {
+                    (KmerVec::U64(kmers), KmerSet::U64(set)) => kmers.iter().for_each(|&kmer| {
+                        set.0[shard(kmer)].insert(kmer);
+                    }),
+                    (KmerVec::U128(kmers), KmerSet::U128(set)) => kmers.iter().for_each(|&kmer| {
+                        set.0[shard(kmer)].insert(kmer);
+                    }),
+                    _ => unreachable!(),
+                }
+            }
+            let contains = |kmer: u128| match &targets {
+                KmerSet::U64(set) => set.contains(&(kmer as u64)),
+                KmerSet::U128(set) => set.contains(&kmer),
+            };
+            for mates in [1, 2] {
+                let mut expected = std::collections::BTreeMap::<u128, CountDepth>::new();
+                let mut processor = CountProcessor::new(
+                    kmers.clone(),
+                    Arc::new(targets.clone()),
+                    AbundanceMap::new(k),
+                );
+                for group in records.chunks(mates) {
+                    let group: Vec<&[u8]> = group.iter().map(Vec::as_slice).collect();
+                    let mut hits: Vec<u128> = match kmers.pool(&group) {
+                        KmerVec::U64(kmers) => kmers.iter().map(|&kmer| kmer as u128).collect(),
+                        KmerVec::U128(kmers) => kmers.clone(),
+                    };
+                    hits.retain(|&kmer| contains(kmer));
+                    if mates > 1 {
+                        hits.sort_unstable();
+                        hits.dedup();
+                    }
+                    hits.iter()
+                        .for_each(|&kmer| *expected.entry(kmer).or_default() += 1);
+                    processor.process(b"", &group).unwrap();
+                }
+                processor.finish().unwrap();
+                let counted: std::collections::BTreeMap<u128, CountDepth> = match processor.counts {
+                    Counts::U64(map) => map
+                        .0
+                        .iter()
+                        .flatten()
+                        .map(|(&kmer, &count)| (kmer as u128, count))
+                        .collect(),
+                    Counts::U128(map) => map.0.iter().flatten().map(|(&k, &c)| (k, c)).collect(),
+                };
+                assert!(!expected.is_empty());
+                assert_eq!(counted, expected, "k={k} s={s} mates={mates}");
+            }
+        }
+    }
 
     #[test]
     fn shared_keys_count_once_even_across_three_targets() {
