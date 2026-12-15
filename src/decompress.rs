@@ -38,22 +38,33 @@ impl fmt::Display for Codec {
 }
 
 /// Stream decompressed by its magic bytes, or passed through
-pub(crate) enum Decompressed<R> {
+pub(crate) enum Decompressed<R: BufRead> {
     Plain(R),
     Gzip(GzReader<R>),
-    #[cfg(feature = "cli")]
-    Zstd(zstd::Decoder<'static, R>),
+    Zstd(Box<zefiro::Reader<R>>),
     #[cfg(feature = "xz")]
     Xz(liblzma::bufread::XzDecoder<R>),
 }
 
 impl<R: BufRead> Decompressed<R> {
-    pub(crate) fn new(mut inner: R) -> io::Result<Self> {
-        Ok(match Codec::sniff(inner.fill_buf()?) {
+    pub(crate) fn new(inner: R) -> io::Result<Self> {
+        Ok(Self::with_threads(inner, 1)?.0)
+    }
+
+    /// Return the reader and the workers available for record processing
+    pub(crate) fn with_threads(mut inner: R, mut threads: usize) -> io::Result<(Self, usize)> {
+        let reader = match Codec::sniff(inner.fill_buf()?) {
             None => Self::Plain(inner),
             Some(Codec::Gzip) => Self::Gzip(GzReader::new(inner)),
-            #[cfg(feature = "cli")]
-            Some(Codec::Zstd) => Self::Zstd(zstd::Decoder::with_buffer(inner)?),
+            Some(Codec::Zstd) => {
+                let mut decoder = zefiro::Decoder::new();
+                // Zefiro counts the caller and only pays off from six threads
+                if threads >= 6 {
+                    decoder.set_threads(2);
+                    threads -= 1;
+                }
+                Self::Zstd(Box::new(zefiro::Reader::with_decoder(decoder, inner)))
+            }
             #[cfg(feature = "xz")]
             Some(Codec::Xz) => Self::Xz(liblzma::bufread::XzDecoder::new_multi_decoder(inner)),
             #[cfg(not(feature = "xz"))]
@@ -63,7 +74,8 @@ impl<R: BufRead> Decompressed<R> {
                     format!("{codec} input is not supported"),
                 ));
             }
-        })
+        };
+        Ok((reader, threads))
     }
 }
 
@@ -72,7 +84,6 @@ impl<R: BufRead> Read for Decompressed<R> {
         match self {
             Self::Plain(r) => r.read(out),
             Self::Gzip(r) => r.read(out),
-            #[cfg(feature = "cli")]
             Self::Zstd(r) => r.read(out),
             #[cfg(feature = "xz")]
             Self::Xz(r) => r.read(out),
@@ -208,6 +219,19 @@ mod tests {
         let mut reader = GzReader::new(&b"invalid gzip"[..]);
         assert_eq!(reader.read(&mut []).unwrap(), 0);
         assert!(reader.read(&mut [0; 1]).is_err());
+    }
+
+    #[test]
+    fn zstd_reserves_one_worker_from_six_threads() {
+        let input = std::fs::read("data/rsviruses17900.1k.fastq.zst").unwrap();
+        let expected = io::read_to_string(zefiro::Reader::new(&input[..])).unwrap();
+        for (threads, workers) in [(1, 1), (5, 5), (6, 5), (8, 7)] {
+            let (reader, remaining) = Decompressed::with_threads(&input[..], threads).unwrap();
+            assert_eq!(remaining, workers);
+            assert!(io::read_to_string(reader).unwrap() == expected);
+        }
+        let gzip = gzip_member(b"ACGT", false);
+        assert_eq!(Decompressed::with_threads(&gzip[..], 8).unwrap().1, 8);
     }
 
     #[test]

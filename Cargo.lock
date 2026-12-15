@@ -147,6 +147,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "branches"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "51c82644050cf88ebc2708889f6e609a908226d0d4d4684ca94c3cd60e62a57d"
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1153,7 +1159,7 @@ dependencies = [
  "sirocco",
  "tempfile",
  "wincode",
- "zstd",
+ "zefiro",
 ]
 
 [[package]]
@@ -1250,6 +1256,12 @@ dependencies = [
  "quote",
  "syn 3.0.6",
 ]
+
+[[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "unicode-ident"
@@ -1517,6 +1529,16 @@ dependencies = [
  "serde_json",
  "unicode-xid",
  "wasmparser",
+]
+
+[[package]]
+name = "zefiro"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "786c7e0928aec9d2cbdfec49a9ec7f388b736bd550407f78b7ef2156b49c7c86"
+dependencies = [
+ "branches",
+ "twox-hash",
 ]
 
 [[package]]

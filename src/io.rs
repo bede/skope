@@ -1,8 +1,8 @@
 //! Native file I/O: inputs, readers, CBQ, target discovery and output writers
 use crate::{
-    DEFAULT_KMER_LENGTH, DEFAULT_SMER_LENGTH, INDEX_MAGIC, IndexKind, Input, ProcessingStats,
-    SeqProcessor, classify, decompress::Codec, derive_sample_name, fastx_reader, format_bp,
-    format_bp_per_sec, processor_error, query, validate_k_s,
+    DEFAULT_KMER_LENGTH, DEFAULT_SMER_LENGTH, Decompressed, INDEX_MAGIC, IndexKind, Input,
+    ProcessingStats, SeqProcessor, classify, decompress::Codec, derive_sample_name, fastx_reader,
+    format_bp, format_bp_per_sec, processor_error, query, validate_k_s,
 };
 use anyhow::{Context, Result};
 use binseq::{BinseqRecord, cbq};
@@ -79,24 +79,14 @@ fn is_sample_limit_error(err: &paraseq::Error) -> bool {
     }
 }
 
-type FastxReader = crate::FastxReader<BufReader<Box<dyn Read + Send>>>;
-
-/// Read a path, treating `-` as stdin, in paraseq's default batches of 1024 records
-fn open_reader(path: &Path) -> Result<FastxReader> {
+/// Open a buffered stream, treating `-` as stdin
+fn open_stream(path: &Path) -> Result<BufReader<Box<dyn Read + Send>>> {
     let stream: Box<dyn Read + Send> = if path == Path::new("-") {
         Box::new(std::io::stdin())
     } else {
         Box::new(File::open(path).with_context(|| format!("Failed to open {}", path.display()))?)
     };
-    fastx_reader(BufReader::with_capacity(1 << 20, stream))
-}
-
-/// Read seqs in 1 mib batches extrapolating from first record
-/// Beware that larger batches make --limit coarser
-fn reader_for_path(path: &Path) -> Result<FastxReader> {
-    let mut reader = open_reader(path)?;
-    reader.update_batch_size_in_bp(1024 * 1024)?;
-    Ok(reader)
+    Ok(BufReader::with_capacity(1 << 20, stream))
 }
 
 pub(crate) fn validate_index_output(path: Option<&Path>) -> Result<()> {
@@ -270,6 +260,14 @@ pub(crate) fn process_input<P: SeqProcessor>(
     progress: Progress,
     threads: usize,
 ) -> Result<ProcessingStats> {
+    let threads = match threads {
+        0 => rayon::current_num_threads(),
+        n => n,
+    };
+    let open = |path: &Path| -> Result<_> {
+        let (stream, workers) = Decompressed::with_threads(open_stream(path)?, threads)?;
+        Ok((paraseq::fastx::Reader::new(stream)?, workers))
+    };
     let mut seqs = Seqs {
         processor,
         progress,
@@ -277,7 +275,11 @@ pub(crate) fn process_input<P: SeqProcessor>(
     // Mates keep fixed batches, since sizing by first record length can split pairs
     let result = handle_process_result(match input {
         Input::File(path) if is_cbq(path) => process_cbq(path, &seqs, threads),
-        Input::File(path) => reader_for_path(path)?.process_parallel(&mut seqs, threads),
+        Input::File(path) => {
+            let (mut reader, workers) = open(path)?;
+            reader.update_batch_size_in_bp(1 << 20)?;
+            reader.process_parallel(&mut seqs, workers)
+        }
         Input::Interleaved(path) | Input::Paired(path, _) | Input::Paired(_, path)
             if is_cbq(path) =>
         {
@@ -287,10 +289,14 @@ pub(crate) fn process_input<P: SeqProcessor>(
             )
         }
         Input::Interleaved(path) => {
-            open_reader(path)?.process_parallel_interleaved(&mut seqs, threads)
+            let (reader, workers) = open(path)?;
+            reader.process_parallel_interleaved(&mut seqs, workers)
         }
         Input::Paired(r1, r2) => {
-            open_reader(r1)?.process_parallel_paired(open_reader(r2)?, &mut seqs, threads)
+            // Paraseq can already read the two mates concurrently
+            let first = fastx_reader(open_stream(r1)?)?;
+            let second = fastx_reader(open_stream(r2)?)?;
+            first.process_parallel_paired(second, &mut seqs, threads)
         }
     });
     let stats = seqs.progress.finish();
@@ -332,10 +338,6 @@ fn process_cbq<P: SeqProcessor>(
     // Empty, carrying the file header
     let block = reader.block.clone();
     let state: CbqState = Mutex::new(Some((reader, 0)));
-    let threads = match threads {
-        0 => std::thread::available_parallelism().map_or(1, usize::from),
-        n => n,
-    };
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
             .map(|_| {

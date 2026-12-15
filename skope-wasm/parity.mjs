@@ -5,7 +5,7 @@ import { closeSync, fstatSync, mkdtempSync, openSync, readdirSync, readFileSync,
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gzipSync, zstdDecompressSync } from "node:zlib";
+import { gzipSync, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { Query, matesName, sampleName } from "./pkg-node/skope_wasm.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -16,11 +16,13 @@ const targetDir = join(root, "data/target-dir");
 const dirFiles = readdirSync(targetDir).filter((f) => f.endsWith(".fa")).sort().map((f) => join(targetDir, f));
 
 // Plain, gzipped and mate-split copies of the zstd sample
-const fastq = zstdDecompressSync(readFileSync(join(root, "data/rsviruses17900.1k.fastq.zst"))).toString();
+const sampleZst = join(root, "data/rsviruses17900.1k.fastq.zst");
+const fastq = zstdDecompressSync(readFileSync(sampleZst)).toString();
 const records = fastq.trimEnd().split("\n").reduce((acc, line, i) => (i % 4 ? (acc[acc.length - 1] += `\n${line}`) : acc.push(line), acc), []);
 const write = (name, data) => (writeFileSync(join(tmp, name), data), join(tmp, name));
 const sample = write("sample.fq", fastq);
 const sampleGz = write("sample.fq.gz", gzipSync(fastq));
+const targetsZst = write("targets.fa.zst", zstdCompressSync(readFileSync(targets)));
 const targetsGz = write("targets.fa.gz", gzipSync(readFileSync(targets)));
 const r1 = write("mates_R1.fq", records.filter((_, i) => i % 2 === 0).map((r) => `${r}\n`).join(""));
 const r2 = write("mates_R2.fq", records.filter((_, i) => i % 2 === 1).map((r) => `${r}\n`).join(""));
@@ -127,6 +129,7 @@ const scenarios = {
     options: { individual: true, kmer: 35, allKmers: true, fraction: 0.5, complexity: 0.3, noTotal: true, sort: "input" },
   },
   "gzip targets and sample": { targets: targetsGz, samples: [{ files: [sampleGz] }], options: { individual: true } },
+  "zstd targets and sample": { targets: targetsZst, samples: [{ files: [sampleZst] }], options: { individual: true } },
   "directory of targets": { targets: targetDir, samples: single, options: { confidence: true } },
   "background masking": { targets, background: [dirFiles[0]], samples: single, options: { individual: true } },
   "paired, interleaved and single samples": {

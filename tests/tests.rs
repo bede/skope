@@ -2923,8 +2923,7 @@ fn test_gzip_members_match_plain_input() {
     use std::process::{Command, Stdio};
     let mut fastq = Vec::new();
     let sample = std::fs::File::open("data/rsviruses17900.1k.fastq.zst").unwrap();
-    zstd::Decoder::new(sample)
-        .unwrap()
+    zefiro::Reader::new(std::io::BufReader::new(sample))
         .read_to_end(&mut fastq)
         .unwrap();
     let gzip = |part: &[u8]| {

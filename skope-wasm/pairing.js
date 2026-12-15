@@ -1,5 +1,5 @@
 // R1/R2 pairing of dropped sample files, from updeacon-s3
-export const SEQ_RE = /\.(fastq|fq|fasta|fa)(\.gz)?$/i;
+export const SEQ_RE = /\.(fastq|fq|fasta|fa)(\.(gz|zst))?$/i;
 
 const MATE_PATTERNS = [
   /(^|[._])R([12])(?=([._-]|$))/i,

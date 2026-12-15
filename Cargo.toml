@@ -19,7 +19,7 @@ too_many_arguments = "allow"
 
 [features]
 # Native file I/O, multithreading and the skope binary
-cli = ["dep:clap", "dep:rayon", "dep:csv", "dep:indicatif", "dep:binseq", "dep:zstd"]
+cli = ["dep:clap", "dep:rayon", "dep:csv", "dep:indicatif", "dep:binseq"]
 # Build without AVX2, NEON or simd128
 scalar = ["packed-seq/scalar", "simd-minimizers/scalar"]
 # xz input, building liblzma from C
@@ -52,9 +52,9 @@ paraseq = { version = "0.6.0", default-features = false, features = ["anyhow"] }
 # BINSEQ CBQ input. binseq >=0.9.6 canonicalises non-N ambiguous bases to N
 binseq = { version = "0.9.6", default-features = false, features = ["anyhow"], optional = true }
 
-# gzip in pure Rust, zstd and xz through C libraries
+# gzip and zstd in pure Rust, xz through a C library
 sirocco = "0.4.2"
-zstd = { version = "0.13", optional = true }
+zefiro = "1.1"
 liblzma = { version = "0.4", features = ["static"], optional = true }
 
 [dev-dependencies]
