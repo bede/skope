@@ -40,6 +40,31 @@ fn test_multisample_processing() {
 }
 
 #[test]
+fn test_query_more_samples_than_threads() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("target.fa");
+    write_fasta(&target, "t", SEQ_A);
+    let samples = ["e", "c", "d", "a", "b"].map(|name| {
+        let path = dir.path().join(format!("{name}.fa"));
+        write_fasta(&path, name, if name == "c" { SEQ_B } else { SEQ_A });
+        path
+    });
+    let run = |threads: &str| {
+        let mut cmd = sample_command("query", &target);
+        cmd.args(["-t", threads, "--no-total"]).args(&samples);
+        successful_tsv(cmd.output().unwrap())
+    };
+    let tsv = run("4");
+    assert_eq!(tsv, run("1"));
+    let names: Vec<_> = tsv
+        .lines()
+        .skip(1)
+        .map(|l| l.split('\t').nth(1).unwrap())
+        .collect();
+    assert_eq!(names, ["e", "c", "d", "a", "b"]);
+}
+
+#[test]
 fn test_multisample_tsv_structure() {
     let temp_output = NamedTempFile::new().unwrap();
     let output_path = temp_output.path().to_path_buf();

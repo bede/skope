@@ -356,6 +356,15 @@ impl AbundanceMap {
     }
 }
 
+/// Allow 4x thread oversubscription when processing multiple samples
+fn threads_per_sample(threads: usize, samples: usize) -> usize {
+    let threads = match threads {
+        0 => rayon::current_num_threads(),
+        n => n,
+    };
+    threads.div_ceil(samples.max(1)).max(4).min(threads)
+}
+
 /// Process a single sample's sequences and calculate statistics
 fn process_sample(
     sample: &[Input],
@@ -363,6 +372,7 @@ fn process_sample(
     targets: &[TargetInfo],
     targets_kmers: Arc<KmerSet>,
     abundance_thresholds: &[usize],
+    threads: usize,
     config: &ContainmentConfig,
 ) -> Result<SampleResults> {
     // Silence per-sample progress for >1 sample
@@ -379,7 +389,7 @@ fn process_sample(
             Arc::clone(&targets_kmers),
             config.kmer_length,
             config.smer_length,
-            config.threads,
+            threads,
             quiet_sample,
             config.limit_bp.map(|limit| limit.saturating_sub(total_bp)),
             "Processing sample",
@@ -802,9 +812,7 @@ pub fn run_query(config: &ContainmentConfig) -> Result<()> {
         }
     }
 
-    // Process each sample in parallel
-    use rayon::prelude::*;
-
+    let sample_threads = threads_per_sample(config.threads, config.sample_inputs.len());
     let is_multisample = config.sample_inputs.len() > 1;
     let completed = if is_multisample && !config.quiet {
         // Give us a blank line to overwrite
@@ -832,6 +840,7 @@ pub fn run_query(config: &ContainmentConfig) -> Result<()> {
                 &targets,
                 Arc::clone(&targets_kmers),
                 &abundance_thresholds,
+                sample_threads,
                 config,
             );
 
@@ -883,4 +892,32 @@ fn output_results(
     )?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::threads_per_sample;
+
+    #[test]
+    fn sample_thread_budget() {
+        assert_eq!(threads_per_sample(1, 20), 1);
+        assert_eq!(threads_per_sample(2, 20), 2);
+        assert_eq!(threads_per_sample(3, 20), 3);
+        assert_eq!(threads_per_sample(16, 1), 16);
+        assert_eq!(threads_per_sample(16, 3), 6);
+        assert_eq!(threads_per_sample(16, 4), 4);
+        assert_eq!(threads_per_sample(16, 100), 4);
+    }
+
+    #[test]
+    fn auto_uses_rayon_pool_size() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(6)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            assert_eq!(threads_per_sample(0, 1), 6);
+            assert_eq!(threads_per_sample(0, 2), 4);
+        });
+    }
 }

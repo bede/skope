@@ -396,7 +396,7 @@ enum Commands {
         #[command(flatten)]
         samples: SampleArgs,
 
-        /// Number of execution threads (0 = auto)
+        /// Number of executions threads (0 = auto)
         #[arg(short = 't', long = "threads", default_value_t = 8)]
         threads: usize,
 

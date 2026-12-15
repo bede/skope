@@ -2,7 +2,7 @@
 
 # Skope
 
-Ultrafast online abundance-aware containment estimation. Skope is designed for screening large sequence collections for target genomes rapidly using little memory. Skope uses syncmers for more even target *k*-mer sampling than FracMinHash, yet can discard syncmers with FracMinHash (`--fraction`) to save memory. In contrast with Sylph and Sourmash, Skope's memory usage is dictated by the sketch of the targets rather than that of the sequence collection being searched. With multithreading, Skope can estimate containment an order of magnitude faster than other tools, sustaining up to 10 gigabases per second of throughput using a 16-core AMD 9950X3D system. Skope supports specifying arbitrary abundance thresholds at which to calculate containment, providing a fast alternative to mapping-based coverage-at-depth calculation. `--discriminatory` mode enables containment calculation using only *k*-mers exclusive to each target, facilitating e.g. strain identification. The `--background` argument similarly removes from consideration any *k*-mers shared between targets and specified background sequences, making it possible to precompute a tiny target *k*-mer index excluding nonspecific *k*-mers from across the tree of life. Skope's data structures are collision-free by design. Syncmer selection may be bypassed entirely using `--all-kmers` in order to e.g. hunt for arbitrary *k*-mers of interest in large sequence collections. Like [Deacon](https://github.com/bede/deacon), Skope supports FASTA/FASTQ[.gz|.xz|.zst] and Binseq CBQ/CBA formats, the latter providing better compression ratio than FASTX with up to 10x greater throughput in `skope query`.
+Ultrafast online abundance-aware containment estimation. Skope is designed for rapidly screening large sequence collections for target genomes using little memory. Skope uses syncmers for more even target *k*-mer sampling than FracMinHash, yet can discard syncmers with FracMinHash (`--fraction`) to save memory. In contrast with Sylph and Sourmash, Skope's memory usage is dictated by the sketch of the targets rather than that of the sequence collection being searched. With multithreading, Skope can estimate containment an order of magnitude faster than other tools, sustaining up to 10 gigabases per second of throughput using a 16-core AMD 9950 system. Skope supports specifying arbitrary abundance thresholds at which to calculate containment, providing a fast alternative to mapping-based coverage-at-depth calculation. `--discriminatory` mode enables containment calculation using only *k*-mers exclusive to each target, facilitating e.g. strain identification. The `--background` argument similarly removes from consideration any *k*-mers shared between targets and specified background sequences, making it possible to precompute a tiny target *k*-mer index excluding nonspecific *k*-mers from across the tree of life. Skope's data structures are collision-free by design. Syncmer selection may be bypassed entirely using `--all-kmers` in order to e.g. hunt for arbitrary *k*-mers of interest in large sequence collections. Like [Deacon](https://github.com/bede/deacon), Skope supports FASTA/FASTQ[.gz|.xz|.zst] and Binseq CBQ/CBA formats, the latter providing better compression ratio than FASTX with up to 10x greater throughput in `skope query`.
 
 Skope is used in applications such as [metagenomic control validation](https://www.medrxiv.org/content/10.64898/2026.05.18.26353500v1), [wastewater surveillance](https://github.com/nrminor/silly-fast-bfx), and bacterial strain identification. Skope also runs in the browser at 2/3 native speed (single threaded): [bede.im/skope](https://bede.im/skope/).
 
@@ -104,7 +104,7 @@ Options:
   -n, --names <NAME,...>                Comma-separated sample names (default is file/dir name without extension)
       --interleaved                     Sample files outside R1,R2 pairs are interleaved pairs
   -l, --limit <BASES>                   Terminate processing after approximately this many bases (e.g. 50M, 10G)
-  -t, --threads <THREADS>               Number of execution threads (0 = auto) [default: 8]
+  -t, --threads <THREADS>               Number of executions threads (0 = auto) [default: 8]
   -o, --output <OUTPUT>                 Path to output file (- for stdout) [default: -]
       --sort <SORT>                     Sort results [default: containment] [possible values: containment, target, input]
       --dump-kmers <FILE>               Dump selected target k-mers to TSV file (target, position, kmer)
@@ -112,6 +112,13 @@ Options:
   -q, --quiet                           Suppress progress reporting
   -h, --help                            Print help
 ```
+
+> [!NOTE]
+> **Multithreading**
+>
+> Skope uses multithreading extensively to improve practical performance with both single and multiple input files. By default Skope uses 8 threads, and using more may increase throughput for uncompressed FASTX or CBQ input, and sufficient disk IO. If appears not to be using all provided threads, it is likely because it is starved of input due to either decompression speed or limited disk IO.
+>
+> Given multiple samples to process at once with e.g. `skope query 1.fq 2.fq 3.fq…`, Skope will oversubscribe thread allocations up to 4x to improve real-world throughput at the expense of memory usage. You may disable thread oversubscription by specifying fewer `--threads`.
 
 ## Confidence
 
@@ -122,8 +129,6 @@ skope query --confidence refs.fa sample.fq
 ```
 
 - `containmentX_ci`: a 95% Wilson score confidence interval for each containment estimate reflecting uncertainty in the proportion `hits/target_kmers` at each abundance threshold. This is written as `{lower}-{upper}`. Intervals are narrower for long target sequences and wider for short targets and/or low containment.
-
-- `patchiness`: a Wald–Wolfowitz runs test for clustering of `containment1` hits along the target sequence. Written as `{z}|{p}`, positive `z` means that selected *k*-mer distribution is more patchy than expected for the same hit count, and `p` is the one-sided normal-approximation p-value. Displayed only for `z > 0` and `p <= 0.05` (otherwise `-`), which can also mean the test was skipped for too few eligible k-mers, hits, or misses.
 
 - `ani_est`: a containment ANI estimate based on `containment1`. Skope transforms containment with `containment^(1/k)`, and when the low-coverage depth histogram is sufficient it first applies the Sylph-like Poisson sampling adjustment `containment1 / Pr(Pois(λ) >= 1)`. If the adjustment cannot be estimated, the unadjusted containment ANI is reported instead.
 
