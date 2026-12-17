@@ -12,7 +12,22 @@ import os
 import sys
 
 import altair as alt
+import numpy as np
 import pandas as pd
+
+
+def weighted_median(lengths, counts):
+    order = np.argsort(lengths.to_numpy())
+    lengths = lengths.to_numpy()[order]
+    cum = counts.to_numpy()[order].cumsum()
+    n = cum[-1]
+    lo = lengths[np.searchsorted(cum, (n + 1) // 2)]
+    hi = lengths[np.searchsorted(cum, n // 2 + 1)]
+    return (lo + hi) / 2
+
+
+def format_bp(x):
+    return f"{x:,.0f}" if float(x).is_integer() else f"{x:,.1f}"
 
 
 def main():
@@ -102,6 +117,25 @@ def main():
 
         sample_order = df["sample"].dropna().astype(str).unique().tolist()
 
+        # Exact per-sample median over the plotted length range
+        in_range = df[df["length"] >= args.min_len]
+        if args.max_len is not None:
+            in_range = in_range[in_range["length"] <= args.max_len]
+        medians = (
+            in_range.groupby("sample")[["length", "count"]]
+            .apply(lambda g: weighted_median(g["length"], g["count"]))
+            .rename("median")
+            .reset_index()
+        )
+        labels = {
+            row.sample: f"{row.sample} (median {format_bp(row.median)} bp)"
+            for row in medians.itertuples()
+        }
+        medians["label"] = medians["sample"].map(labels)
+        label_order = [labels[s] for s in sample_order if s in labels]
+        if args.debug:
+            print(f"\nMedians:\n{medians}")
+
         alt.data_transformers.enable("json")
 
         y_scale_kwargs = {"type": "log" if args.log_scale else "linear"}
@@ -111,6 +145,12 @@ def main():
                 args.max_y,
             ]
         y_scale = alt.Scale(**y_scale_kwargs)
+        color = alt.Color(
+            "label:N",
+            title="Sample",
+            sort=label_order,
+            scale=alt.Scale(scheme=args.colours),
+        )
 
         if args.mode == "kde":
             # Filter data by x limits before expanding
@@ -129,31 +169,29 @@ def main():
                     })
             kde_df = pd.DataFrame(expanded_rows)
             kde_df["total_count"] = kde_df.groupby(["sample"])["length"].transform("count")
+            kde_df["label"] = kde_df["sample"].map(labels)
+            data = pd.concat([kde_df, medians], ignore_index=True)
 
             x_scale_kwargs = {"zero": False}
             if args.max_len is not None:
                 x_scale_kwargs["domain"] = [args.min_len, args.max_len]
 
-            base = (
-                alt.Chart(kde_df)
+            x_scale = alt.Scale(**x_scale_kwargs)
+            line = (
+                alt.Chart()
+                .transform_filter("!isValid(datum.median)")
                 .transform_density(
                     density="length",
-                    groupby=["sample", "total_count"],
+                    groupby=["sample", "label", "total_count"],
                     bandwidth=args.bandwidth,
                     as_=["length", "density"],
                 )
                 .transform_calculate(frequency="datum.density * datum.total_count")
                 .mark_line(strokeWidth=2, interpolate="monotone", clip=True)
                 .encode(
-                    x=alt.X("length:Q", title="Read length (bp)",
-                            scale=alt.Scale(**x_scale_kwargs)),
+                    x=alt.X("length:Q", title="Read length (bp)", scale=x_scale),
                     y=alt.Y("frequency:Q", title="Frequency", scale=y_scale),
-                    color=alt.Color(
-                        "sample:N",
-                        title="Sample",
-                        sort=sample_order,
-                        scale=alt.Scale(scheme=args.colours),
-                    ),
+                    color=color,
                 )
             )
         else:
@@ -170,30 +208,36 @@ def main():
                 agg = agg[agg["density"] >= args.min_y]
             if args.max_y is not None:
                 agg = agg[agg["density"] <= args.max_y]
+            agg["label"] = agg["sample"].map(labels)
+            data = pd.concat([agg, medians], ignore_index=True)
 
-            base = (
-                alt.Chart(agg)
+            x_scale = alt.Scale(domain=[min_len, max_len])
+            line = (
+                alt.Chart()
+                .transform_filter("!isValid(datum.median)")
                 .mark_line(interpolate="step-after", strokeWidth=2, clip=True)
                 .encode(
-                    x=alt.X(
-                        "bin:Q",
-                        title="Read length (bp)",
-                        scale=alt.Scale(domain=[min_len, max_len]),
-                    ),
+                    x=alt.X("bin:Q", title="Read length (bp)", scale=x_scale),
                     y=alt.Y(
                         "density:Q",
                         stack=None,
                         title="Read count / bp",
                         scale=y_scale,
                     ),
-                    color=alt.Color(
-                        "sample:N",
-                        title="Sample",
-                        sort=sample_order,
-                        scale=alt.Scale(scheme=args.colours),
-                    ),
+                    color=color,
                 )
             )
+
+        rule = (
+            alt.Chart()
+            .transform_filter("isValid(datum.median)")
+            .mark_rule(strokeDash=[6, 4], strokeWidth=1.5, clip=True)
+            .encode(
+                x=alt.X("median:Q", title="Read length (bp)", scale=x_scale),
+                color=color,
+            )
+        )
+        base = alt.layer(line, rule, data=data)
 
         if args.facet:
             chart = (
@@ -208,14 +252,14 @@ def main():
                 )
                 .resolve_scale(y="independent")
                 .properties(title=args.title)
-                .configure_legend(titleFontSize=12, labelFontSize=11)
+                .configure_legend(titleFontSize=12, labelFontSize=11, labelLimit=0)
                 .configure_axis(labelFontSize=11, titleFontSize=12)
                 .configure_title(fontSize=14)
             )
         else:
             chart = (
                 base.properties(width=800, height=500, title=args.title)
-                .configure_legend(titleFontSize=12, labelFontSize=11)
+                .configure_legend(titleFontSize=12, labelFontSize=11, labelLimit=0)
                 .configure_axis(labelFontSize=11, titleFontSize=12)
                 .configure_title(fontSize=14)
             )

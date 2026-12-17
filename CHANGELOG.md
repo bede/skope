@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Support for BINSEQ CBQ input (`.cbq`/`.cba`) for targets, backgrounds and samples. Paired reads are supported either as separate files with comma-delimited paths or as single files in conjunction with `--interleaved`.
 - `--all-kmers` disables syncmer selection and instead selects and evaluates all (canonical) *k*-mers. Underneath this simply fixes `s=0`. Use this to hunt for individual k-mers. This uses more memory!
 - WebAssembly bindings for `skope query`, with a browser demo. See [Browser](README.md#browser).
+- `lenhist.py` marks each sample's median length with a dashed line and shows it in the legend.
 
 ### Changed
 
