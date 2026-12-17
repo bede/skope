@@ -8,7 +8,6 @@ description = "Accelerated genome containment and abundance estimation"
 authors = ["Bede Constantinides <b@bede.im>"]
 edition = "2024"
 repository = "https://github.com/bede/skope"
-homepage = "https://github.com/bede/skope"
 keywords = ["bioinformatics", "genomics"]
 categories = ["science", "command-line-utilities"]
 license = "MIT"
@@ -41,7 +40,7 @@ anyhow = "1.0"
 rayon = { version = "1", optional = true }
 csv = { version = "1.4", optional = true }
 rapidhash = "4.4.1"
-parking_lot = "0.12"
+parking_lot = "0.13"
 indicatif = { version = "0.18", optional = true }
 wincode = "0.6.1"
 
@@ -50,7 +49,7 @@ simd-minimizers = "3.1.0"
 
 paraseq = { version = "0.6.0", default-features = false, features = ["anyhow"] }
 # BINSEQ CBQ input. binseq >=0.9.6 canonicalises non-N ambiguous bases to N
-binseq = { version = "0.9.6", default-features = false, features = ["anyhow"], optional = true }
+binseq = { version = "0.11", default-features = false, features = ["anyhow"], optional = true }
 
 # gzip and zstd in pure Rust, xz through a C library
 sirocco = "0.4.2"
@@ -60,7 +59,7 @@ liblzma = { version = "0.4", features = ["static"], optional = true }
 [dev-dependencies]
 flate2 = "1.1"
 tempfile = "3.27"
-nix = { version = "0.31", features = ["fs", "term"] }
+nix = { version = "0.32", features = ["fs", "term"] }
 
 [profile.release]
 opt-level = 3
