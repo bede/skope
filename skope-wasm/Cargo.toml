@@ -1,6 +1,6 @@
 [package]
 name = "skope-wasm"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "WebAssembly bindings for skope query"
 repository = "https://github.com/bede/skope"

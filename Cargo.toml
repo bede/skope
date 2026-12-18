@@ -3,7 +3,7 @@ members = [".", "skope-wasm"]
 
 [package]
 name = "skope"
-version = "0.5.0"
+version = "0.6.0"
 description = "Accelerated genome containment and abundance estimation"
 authors = ["Bede Constantinides <b@bede.im>"]
 edition = "2024"
@@ -11,7 +11,7 @@ repository = "https://github.com/bede/skope"
 keywords = ["bioinformatics", "genomics"]
 categories = ["science", "command-line-utilities"]
 license = "MIT"
-exclude = ["data/*", "plot/*", "*.pdf", "*.png"]
+include = ["/src", "/tests", "/README.md", "/CHANGELOG.md", "/LICENSE"]
 
 [lints.clippy]
 too_many_arguments = "allow"

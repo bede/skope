@@ -1011,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "skope"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "binseq",
@@ -1035,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "skope-wasm"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "console_error_panic_hook",
  "js-sys",

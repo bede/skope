@@ -5,34 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-18
 
 ### Added
 
-- `query`, `classify` and `lenhist` accept paired samples, given as R1,R2 or as interleaved files with `--interleaved`. Mates pool their *k*-mers, and paired and single samples can share a run.
-- Support for BINSEQ CBQ input (`.cbq`/`.cba`) for targets, backgrounds and samples. Paired reads are supported either as separate files with comma-delimited paths or as single files in conjunction with `--interleaved`.
-- `--all-kmers` disables syncmer selection and instead selects and evaluates all (canonical) *k*-mers. Underneath this simply fixes `s=0`. Use this to hunt for individual k-mers. This uses more memory!
-- WebAssembly bindings for `skope query`, with a browser demo. See [Browser](README.md#browser).
+- Support for BINSEQ CBQ input (`.cbq`/`.cba`) across targets, backgrounds and samples. Paired reads are supported either as separate files with comma-delimited paths or as single files in conjunction with `--interleaved`.
+- `--all-kmers` disables syncmer selection and instead selects and evaluates all (canonical) *k*-mers. Underneath this fixes `s=0`. Use this to hunt for individual k-mers. Uses more memory!
+- WebAssembly support for `skope query`.
 - `lenhist.py` marks each sample's median length with a dashed line and shows it in the legend.
 
 ### Changed
 
 - Faster `query` on large target sets. Skope reuses sample counts, computes per-target statistics in parallel on native builds and skips ANI estimation unless you specify `--confidence`.
-- Native `query` builds the target set and counts sample hits in parallel across 256 shards.
-- `lenhist` uses RapidHash to count sequence lengths.
 - `--dump-syncmers` is now `--dump-kmers`.
-- Faster `--limit` checks once per batch. Limits are approximate.
-- Commands that write indexes detect uncaptured stdout and refuse to write rather than clobber the current shell.
-- Native file I/O, multithreading and the binary need the new default `cli` feature. Without it, the library builds for wasm32.
+- Faster `--limit` checks once per batch – limits are approximate.
+- Commands that write indexes detect uncaptured stdout and refuse to write rather than clobber shell.
 - ~2.5x faster under wasm32 due to simd128 intrinsics added in packed-seq 5.1.1, seq-hash 0.2.1 and simd-minimizers 3.1.0. Single core throughput for rsviruses17900.fasta is 360 Mbp/s on M5.
 - Index building is parallel and sharded, with lower peak memory. Indexes no longer depend on thread count.
-- Index format version 2 for both index kinds. Rebuild existing indexes. Classification indexes are smaller, storing group bitmasks in `ceil(groups/8)` bytes, and load in parallel.
+- Index format version 2.
 - Faster gzip decompression with sirocco, replacing niffler. gzip is always on, `xz` replaces `compression`, and `gz` is removed.
+- Faster zstd decompression with Zefiro.
+- Faster internal set operations.
 
 ### Fixed
 
 - Abundance thresholds are now capped at 65,535, matching the depth counters. Medians remain accurate at high depths.
-- Fixed integer overflow for base counts under wasm32 caused by using usize (now uses u64).
+- Fixed int overflow for base counts under wasm32 caused by using usize (now uses u64). Classic wasm bug…
 - Sound handling of rare (and horrid) Windows line endings in fastx input ([#101](https://github.com/bede/deacon/issues/101)). Previously `\r` was treated as an ambiguous base and would break syncmer selection in wrapped multiline fastx. Fixed via paraseq 0.6.0.
 - `--fraction` selected different *k*-mers on 32-bit targets, where rapidhash approximates its multiply. Selection on 64-bit targets is unchanged.
 
