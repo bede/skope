@@ -137,7 +137,6 @@ pub(crate) struct Progress {
     label: &'static str,
     start: Instant,
     limit_bp: Option<u64>,
-    limit_reached: bool,
 }
 
 impl Progress {
@@ -154,26 +153,19 @@ impl Progress {
             label,
             start: Instant::now(),
             limit_bp,
-            limit_reached: limit_bp == Some(0),
         })
     }
 
-    /// Count records, failing once a flush has seen the base limit reached
-    pub(crate) fn add(&mut self, seqs: u64, bp: u64) -> paraseq::Result<()> {
-        if self.limit_reached {
-            return Err(paraseq::Error::Io(sample_limit_reached_io_error()));
-        }
+    fn add(&mut self, seqs: u64, bp: u64) {
         self.local.total_seqs += seqs;
         self.local.total_bp += bp;
-        Ok(())
     }
 
     /// Merge into the shared totals, refreshing the spinner every 0.1 Gbp
-    pub(crate) fn flush(&mut self) {
+    fn flush(&mut self) -> bool {
         let mut stats = self.global.lock();
         stats.total_seqs += std::mem::take(&mut self.local.total_seqs);
         stats.total_bp += std::mem::take(&mut self.local.total_bp);
-        self.limit_reached = self.limit_bp.is_some_and(|limit| stats.total_bp >= limit);
         let reported = stats.total_bp / 100_000_000;
         if let Some(spinner) = &self.spinner
             && reported > stats.last_reported
@@ -189,6 +181,7 @@ impl Progress {
                 format_bp_per_sec(stats.total_bp as f64 / secs)
             ));
         }
+        self.limit_bp.is_some_and(|limit| stats.total_bp >= limit)
     }
 
     /// Clear the spinner and return the shared totals
@@ -210,17 +203,17 @@ struct Seqs<P> {
 impl<P: SeqProcessor> Seqs<P> {
     fn process(&mut self, id: &[u8], seqs: &[&[u8]]) -> paraseq::Result<()> {
         let bp = seqs.iter().map(|seq| seq.len() as u64).sum();
-        // A limit interrupts the reader before its normal worker completion hook
-        if let Err(limit) = self.progress.add(seqs.len() as u64, bp) {
-            self.processor.finish()?;
-            return Err(limit);
-        }
+        self.progress.add(seqs.len() as u64, bp);
         self.processor.process(id, seqs)
     }
 
     fn flush(&mut self) -> paraseq::Result<()> {
         self.processor.flush()?;
-        self.progress.flush();
+        if self.progress.flush() {
+            // An interruption skips normal worker completion
+            self.processor.finish()?;
+            return Err(paraseq::Error::Io(sample_limit_reached_io_error()));
+        }
         Ok(())
     }
 }
@@ -260,6 +253,9 @@ pub(crate) fn process_input<P: SeqProcessor>(
     progress: Progress,
     threads: usize,
 ) -> Result<ProcessingStats> {
+    if progress.limit_bp == Some(0) {
+        return Ok(progress.finish());
+    }
     let threads = match threads {
         0 => rayon::current_num_threads(),
         n => n,
@@ -813,22 +809,17 @@ mod tests {
     fn progress_limits_and_flushes_batches_once() {
         let mut worker = Progress::new("Sample", true, Some(301)).unwrap();
         let mut active = worker.clone();
-        worker.add(2, 301).unwrap();
-        worker.flush();
-        worker.flush();
+        worker.add(1, 150);
+        assert!(!worker.flush());
+        worker.add(1, 151);
+        assert!(worker.flush());
+        assert!(worker.flush());
         assert_eq!(worker.finish().total_seqs, 2);
-        assert!(worker.add(2, 301).is_err());
 
-        active.add(2, 301).unwrap();
-        active.flush();
-        assert!(active.add(2, 301).is_err());
+        active.add(2, 301);
+        assert!(active.flush());
         assert_eq!(worker.finish().total_seqs, 4);
         assert_eq!(worker.finish().total_bp, 602);
-
-        let mut zero = Progress::new("Sample", true, Some(0)).unwrap();
-        assert!(zero.add(2, 301).is_err());
-        zero.flush();
-        assert_eq!(zero.finish().total_seqs, 0);
     }
 
     #[test]

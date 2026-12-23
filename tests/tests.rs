@@ -2514,6 +2514,23 @@ fn test_paired_batch_boundaries() {
 }
 
 #[test]
+fn limit_stops_before_malformed_next_batch() {
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("target.fa");
+    let sample = dir.path().join("sample.fq");
+    let seq = pseudo_dna_string(256, 11);
+    write_fasta(&target, "t", &seq);
+    let batch = format!("@r\n{seq}\n+\n{}\n", "I".repeat(256)).repeat(4096);
+    std::fs::write(&sample, batch + "@bad\nACGT\n+\nI\n").unwrap();
+
+    let mut cmd = sample_command("query", &target);
+    cmd.arg(sample).args(["-t", "1"]);
+    assert!(!cmd.output().unwrap().status.success());
+    let tsv = successful_tsv(cmd.args(["-l", "1M"]).output().unwrap());
+    assert_eq!(sample_totals(&tsv, "query")["sample"], (4096, 1 << 20));
+}
+
+#[test]
 fn test_paired_limits() {
     let dir = TempDir::new().unwrap();
     let target = dir.path().join("target.fa");

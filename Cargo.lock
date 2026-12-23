@@ -716,9 +716,9 @@ dependencies = [
 
 [[package]]
 name = "paraseq"
-version = "0.6.3"
+version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da5f1e06221decffa6ae5bd37ef8448a03bffc350cef996e918ee31a33ec4c13"
+checksum = "da81370ae356c1d72352eddac897827fdf266fc9009a199b8ba8c66091b032a5"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
